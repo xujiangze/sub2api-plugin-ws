@@ -1,0 +1,251 @@
+// Package transport 实现出站 HTTP 传输池：按「账号 ID × 解析后代理 URL」
+// 分桶缓存 *http.Transport，支持 LRU 驱逐与配置热更新。
+//
+// 逆向还原说明（darwin-arm64，函数区间 0x100518490-0x100519950）：
+//   - Pool 为单 atomic.Pointer[state]（整体原子换，state 不可变更 + 内部锁）；
+//   - entry 的 client 字段经 48B http.Client 包装 + forwardHTTP 直接调用
+//     net/http.(*Client).do 双重确认；
+//   - map 键 FormatInt(accountID)+"|"+resolvedProxy（"|" 常量 @0x1005c5e10）；
+//   - LRU 驱逐经 sort.Slice 按 lastUsed 排序取最旧空闲者。
+// 证据见 docs/transport-analysis.md。
+package transport
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/http2"
+
+	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/pluginconfig"
+	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/pkg/proxyutil"
+)
+
+// Pool 持有当前生效的 state 快照。读路径无锁（原子 load），
+// map 变更全部在 state.mu 内完成。
+type Pool struct {
+	ptr atomic.Pointer[state] // 二进制实例化了 Load/Store/Swap/CAS 四个包装 @0x100519900
+}
+
+// state 是一份配置对应的完整传输状态（184 字节）。
+type state struct {
+	cfg        pluginconfig.Config // +0x000 值拷贝
+	mu         sync.Mutex          // +0x0a8
+	transports map[string]*entry   // +0x0b0 accountID|proxy → entry
+}
+
+// entry 是一个分桶的传输实例（32 字节）。
+type entry struct {
+	client   *http.Client  // +0x00 &http.Client{Transport: tr}（48B 包装对象）
+	tr       *http.Transport // +0x08 驱逐/关闭时对它调 CloseIdleConnections
+	lastUsed atomic.Int64  // +0x10 time.Now().UnixNano()（release-store 写入）
+	refs     atomic.Int64  // +0x18 在用计数；0 = 空闲可回收
+}
+
+// newState 构造 state（在 New/Apply 中被内联）。
+func newState(cfg pluginconfig.Config) *state {
+	s := new(state)
+	s.cfg = cfg
+	s.transports = make(map[string]*entry)
+	return s
+}
+
+// New 创建传输池。
+func New(cfg pluginconfig.Config) *Pool {
+	p := &Pool{}
+	p.ptr.Store(newState(cfg))
+	return p
+}
+
+// Apply 热替换配置：先换新 state，再关闭旧 state 的全部空闲连接。
+// 活跃请求继续持有旧 entry 引用，不受影响。
+func (p *Pool) Apply(cfg pluginconfig.Config) {
+	old := p.ptr.Swap(newState(cfg))
+	if old != nil {
+		old.closeIdle()
+	}
+}
+
+// Config 返回当前配置。
+func (p *Pool) Config() pluginconfig.Config {
+	if s := p.ptr.Load(); s != nil {
+		return s.cfg
+	}
+	return pluginconfig.Default()
+}
+
+// Acquire 获取（或创建）账号对应的 HTTP 客户端。
+//
+// 返回：client、幂等 release（引用计数 -1 并刷新 lastUsed）、
+// proxyKey（脱敏代理 URL 或 "direct"，wsbridge 连接身份指纹的分桶输入）、错误。
+// maxConnsHint > 0 时每主机连接上限取 max(基线, hint*4)。
+func (p *Pool) Acquire(accountID int64, maxConnsHint int32, proxyURL string) (*http.Client, func(), string, error) {
+	s := p.ptr.Load()
+	if s == nil {
+		return nil, nil, "", errors.New("传输池尚未初始化")
+	}
+	resolved, sanitized, err := s.cfg.ResolveProxy(proxyURL)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	key := strconv.FormatInt(accountID, 10) + "|" + sanitized
+
+	now := time.Now().UnixNano()
+	s.mu.Lock()
+	if e := s.transports[key]; e != nil {
+		e.lastUsed.Store(now)
+		e.refs.Add(1)
+		s.mu.Unlock()
+		return e.client, releaseOnce(e), sanitized, nil
+	}
+	if len(s.transports) >= s.cfg.MaxCachedTransports {
+		if !s.evictOldestIdleLocked() {
+			s.mu.Unlock()
+			return nil, nil, "", errors.New("连接池缓存已满且当前没有可回收连接")
+		}
+	}
+	tr, err := buildTransport(resolved, maxConnsHint, s.cfg)
+	if err != nil {
+		s.mu.Unlock()
+		return nil, nil, "", err
+	}
+	e := &entry{client: &http.Client{Transport: tr}, tr: tr}
+	s.transports[key] = e
+	e.lastUsed.Store(now)
+	e.refs.Add(1)
+	s.mu.Unlock()
+	return e.client, releaseOnce(e), sanitized, nil
+}
+
+// releaseOnce 生成幂等的引用释放闭包（Acquire.func1/.func1.1 @0x100519700）。
+func releaseOnce(e *entry) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.lastUsed.Store(time.Now().UnixNano())
+			e.refs.Add(-1)
+		})
+	}
+}
+
+// closeIdle 关闭本 state 全部传输的空闲连接（@0x100519000）。
+func (s *state) closeIdle() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.transports {
+		e.tr.CloseIdleConnections()
+	}
+}
+
+// evictOldestIdleLocked 驱逐最旧且空闲（refs==0）的分桶（@0x100519130）。
+func (s *state) evictOldestIdleLocked() bool {
+	type candidate struct {
+		key      string
+		lastUsed int64
+	}
+	candidates := make([]candidate, 0, len(s.transports))
+	for k, e := range s.transports {
+		if e.refs.Load() == 0 {
+			candidates = append(candidates, candidate{key: k, lastUsed: e.lastUsed.Load()})
+		}
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[j].lastUsed > candidates[i].lastUsed
+	})
+	victim := candidates[0].key
+	e := s.transports[victim]
+	delete(s.transports, victim)
+	e.tr.CloseIdleConnections()
+	return true
+}
+
+// Probe（@0x100518e00）：验证一套配置能否构建出可用传输（TestConfig 用）。
+// 抛弃式：构建成功即关闭空闲连接，不产生真实上游流量。
+//
+// 逆向注记：二进制中 Probe 还接收一个回调接口（itab 两方法，其一返回
+// channel 作非阻塞收发）[推测：TestConfig 侧的探活/取消钩子]，其类型
+// 定义未在 pclntab 中保留独立名称；此处还原为语义等价的最小实现。
+func (p *Pool) Probe(ctx context.Context, cfg pluginconfig.Config) error {
+	s := p.ptr.Load()
+	if s == nil {
+		return errors.New("传输池尚未初始化")
+	}
+	resolved, _, err := cfg.ResolveProxy("")
+	if err != nil {
+		return err
+	}
+	tr, err := buildTransport(resolved, 1, cfg) // hint=1（@0x100518f34 字面 1）
+	if err != nil {
+		return err
+	}
+	tr.CloseIdleConnections()
+	return nil
+}
+
+// buildTransport 构造单个 http.Transport（@0x100519360）。
+//
+// 代理：http/https 走 tr.Proxy 闭包；socks5/socks5h 走 proxyutil
+// （上游宿主同名包，DNS 由代理解析防泄漏）。EnableHTTP2 时显式配置
+// http2 且启用激进 keepalive（Ping 10s / ReadIdle 5s）。
+func buildTransport(proxyURL *url.URL, maxConnsHint int32, cfg pluginconfig.Config) (*http.Transport, error) {
+	dialer := &net.Dialer{
+		Timeout:   time.Duration(cfg.DialTimeoutSeconds) * time.Second,
+		KeepAlive: time.Duration(cfg.TCPKeepAliveSeconds) * time.Second,
+	}
+	perHostCap := cfg.MaxConnectionsPerHost
+	if maxConnsHint > 0 {
+		if hint := int(maxConnsHint) * 4; hint > perHostCap {
+			perHostCap = hint
+		}
+	}
+
+	tr := &http.Transport{
+		DialContext:         dialer.DialContext,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout: time.Duration(cfg.TLSHandshakeTimeoutSeconds) * time.Second,
+		MaxIdleConns:        cfg.MaxIdleConnections,
+		MaxIdleConnsPerHost: cfg.MaxIdleConnectionsPerHost,
+		MaxConnsPerHost:     perHostCap,
+		IdleConnTimeout:     time.Duration(cfg.IdleHTTPConnectionTimeoutSeconds) * time.Second,
+	}
+
+	if proxyURL != nil {
+		switch strings.ToLower(proxyURL.Scheme) {
+		case "http", "https":
+			proxyStr := proxyURL.String()
+			tr.Proxy = func(*http.Request) (*url.URL, error) {
+				return url.Parse(proxyStr)
+			}
+		case "socks5", "socks5h":
+			if err := proxyutil.ConfigureTransportProxy(tr, proxyURL); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("不支持的代理协议 %q", proxyURL.Scheme)
+		}
+	}
+
+	if cfg.EnableHTTP2 {
+		// 二进制直接调用内部 configureTransports；导出等价物是 ConfigureTransports（复数）。
+		t2, err := http2.ConfigureTransports(tr)
+		if err != nil {
+			return nil, err
+		}
+		t2.ReadIdleTimeout = 5 * time.Second
+		t2.PingTimeout = 10 * time.Second
+	}
+	return tr, nil
+}

@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OpenAI OAuth WS + SSE 加速器</title>
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <main class="card">
+    <h1>OpenAI OAuth WS + SSE 加速器</h1>
+    <p class="hint">只处理 OpenAI OAuth 的流式 Responses。账号分组、Codex 指纹、订阅档位、调度参数和自动代理策略位于“OpenAI OAuth 出站传输”插件。</p>
+    <form id="config-form">
+      <section>
+        <h2>传输加速</h2>
+        <label class="check"><input name="websocket_enabled" type="checkbox"> 启用上游 WebSocket v2</label>
+        <label class="check"><input name="http_fallback_before_first_event" type="checkbox"> 首事件前失败时回退 HTTP</label>
+        <label>出站代理模式
+          <select name="proxy_mode">
+            <option value="account">跟随账号代理</option>
+            <option value="disabled">禁用代理</option>
+            <option value="fixed">固定代理</option>
+          </select>
+        </label>
+        <label id="fixed-proxy-row">固定代理地址<input name="fixed_proxy_url" placeholder="socks5://user:pass@127.0.0.1:1080"></label>
+        <div class="grid">
+          <label>握手超时（秒）<input name="dial_timeout_seconds" type="number" min="1" max="3600"></label>
+          <label>首事件超时（秒）<input name="first_event_timeout_seconds" type="number" min="1" max="3600"></label>
+          <label>事件间超时（秒）<input name="event_read_timeout_seconds" type="number" min="0" max="3600"></label>
+          <label>WS 空闲超时（秒）<input name="idle_websocket_timeout_seconds" type="number" min="0" max="3600"></label>
+          <label>每账号空闲 WS<input name="max_idle_websockets_per_account" type="number" min="0" max="128"></label>
+          <label>最大 WS 消息（字节）<input name="max_websocket_message_bytes" type="number" min="1048576"></label>
+        </div>
+      </section>
+      <div class="actions">
+        <button type="submit">保存配置</button>
+        <button id="test" type="button" class="secondary">测试配置</button>
+      </div>
+    </form>
+    <output id="status" role="status"></output>
+  </main>
+  <script src="assets/bridge-v1.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

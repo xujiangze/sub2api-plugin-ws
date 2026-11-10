@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "id": "local.sub2api.openai-ws-sse-accelerator",
+  "name": "Sub2API OpenAI OAuth WS + SSE 加速器",
+  "version": "0.2.2",
+  "description": "将 OpenAI OAuth 流式 Responses 请求转换为上游 WebSocket v2，并将 SSE 前置元数据事件立即透传；API Key 流程不受影响。",
+  "author": "Sub2API",
+  "requires": {
+    "plugin_protocol": 1,
+    "recommended_sub2api_version": "0.2.5",
+    "sub2api": "\u003e=0.2.4 \u003c0.3.0",
+    "tested_sub2api_versions": [
+      "0.2.5"
+    ],
+    "transport_api": 1,
+    "ui_bridge": 1
+  },
+  "capabilities": [
+    {
+      "account_type": "oauth",
+      "id": "openai.oauth.outbound_transport.v1",
+      "platform": "openai"
+    }
+  ],
+  "runtimes": {
+    "darwin-arm64": {
+      "path": "runtimes/darwin-arm64/plugin"
+    },
+    "linux-amd64": {
+      "path": "runtimes/linux-amd64/plugin"
+    },
+    "linux-arm64": {
+      "path": "runtimes/linux-arm64/plugin"
+    }
+  },
+  "ui": {
+    "entrypoint": "ui/index.html"
+  },
+  "files": {
+    "runtimes/darwin-arm64/plugin": "fec362446bbe58ee2630d159b029501567acdc1252b69501c457e52739c7ce8e",
+    "runtimes/linux-amd64/plugin": "f1e6b470b4b654161de72762ffa2806b87f9e3839bb691a584e57512235ac4f7",
+    "runtimes/linux-arm64/plugin": "24bb42448b1c1d6ccc8fd2cb29bb3d3b797c43f74f314d5f87a2a89dbadb1778",
+    "ui/assets/app.js": "76fb2a2697b0e348162fec34a08fcf158e969e901f9d558fc326fd1074a6be1f",
+    "ui/assets/bridge-v1.js": "6b6fccc73814731cb32b6fd6f602febf7cf28719bb6d95d49af7317c145d8086",
+    "ui/assets/styles.css": "98d216d9e3dbb9ac8f5c64b9a02b81dcc229a31e4ae877d8984ead0e10d5b47e",
+    "ui/index.html": "73d76fac022b17b7f289f25cfc57b4054138f3a8440065e3a6a23277e0a910eb"
+  }
+}

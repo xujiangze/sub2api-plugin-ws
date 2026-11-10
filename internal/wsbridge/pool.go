@@ -1,0 +1,389 @@
+// Package wsbridge 实现上游 WebSocket 连接池。
+//
+// 逆向还原说明（darwin-arm64 二进制，函数区间 0x100525730-0x100527c90）：
+//   - Pool/conn/Lease 结构体布局从字段偏移反推（详见 docs/wsbridge-analysis.md）；
+//   - connectionKey 的 9 个身份头、SHA-256 指纹、key 拼接格式均有地址级证据；
+//   - Acquire 三级决策（粘性 → MRU 空闲 → 新拨号）从控制流完整还原；
+//   - 所有摘除路径幂等（removed 标志），关闭连接一律在锁外执行。
+package wsbridge
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/pluginconfig"
+	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/transport"
+)
+
+// connHeaders 是参与「连接身份指纹」的请求头（@0x1005276c8 栈上表，顺序一致）。
+// 这 9 个头是 OpenAI 上游判定连接/会话身份的输入：鉴权、账号、Codex 客户端
+// 指纹、会话与对话标识、beta 通道。
+var connHeaders = [...]string{
+	"Authorization",
+	"Chatgpt-Account-Id",
+	"Session-Id",
+	"Conversation-Id",
+	"X-Codex-Installation-Id",
+	"X-Codex-Window-Id",
+	"User-Agent",
+	"Originator",
+	"Openai-Beta",
+}
+
+// conn 是池化的单条上游 WebSocket 连接（72 字节，@0x100526260 mallocgc(0x48)）。
+type conn struct {
+	ws   *websocket.Conn // +0x00
+	key  string          // +0x08/+0x10 connectionKey
+	acct int64           // +0x18 账号 ID（stickyKey 用）
+
+	inUse     bool   // +0x20 取出时置位，归还时清除
+	removed   bool   // +0x21 幂等摘除标志
+	idleSince time.Time // +0x28 归还时间（过期判定与 LRU 裁剪依据）
+
+	stickyKeys map[string]struct{} // +0x40 反向索引：本连接承接的粘性 key
+}
+
+// Pool 是按连接身份指纹分桶的 WebSocket 连接池。
+type Pool struct {
+	mu        sync.Mutex                    // +0x00
+	cfg       pluginconfig.Config           // +0x08 .. +0xaf（内嵌 168 字节值拷贝）
+	transport *transport.Pool               // +0xb0 出站 HTTP 传输池（WS 拨号复用其代理）
+	idle      map[string][]*conn            // +0xb8 connectionKey → 空闲连接（尾部为最近归还）
+	sticky    map[string]*conn              // +0xc0 stickyKey → 连接（会话亲和）
+	all       map[*conn]struct{}            // +0xc8 全量簿记（过期清理遍历用）
+}
+
+// Lease 是一次连接租用。Release 与 MarkBroken 共用 once，先到者生效。
+type Lease struct {
+	pool *Pool      // +0x00
+	c    *conn      // +0x08
+	once sync.Once  // +0x10
+}
+
+// New 创建连接池。
+func New(cfg pluginconfig.Config, tp *transport.Pool) *Pool {
+	return &Pool{
+		cfg:       cfg,
+		transport: tp,
+		idle:      make(map[string][]*conn),
+		sticky:    make(map[string]*conn),
+		all:       make(map[*conn]struct{}),
+	}
+}
+
+// config 读取当前配置快照（与 Apply 互斥，@0x1005267c0）。
+func (p *Pool) config() pluginconfig.Config {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cfg
+}
+
+// Apply 热替换配置并排水全部连接（@0x100525730）：
+// 先持锁标记 removed 并换新 map（让并发摘除幂等空转），再锁外逐个关闭。
+func (p *Pool) Apply(cfg pluginconfig.Config) {
+	p.mu.Lock()
+	conns := make([]*conn, 0, len(p.all))
+	for c := range p.all {
+		conns = append(conns, c)
+	}
+	p.cfg = cfg
+	p.idle = make(map[string][]*conn)
+	p.sticky = make(map[string]*conn)
+	p.all = make(map[*conn]struct{})
+	for _, c := range conns {
+		c.removed = true
+	}
+	p.mu.Unlock()
+	for _, c := range conns {
+		closeConn(c.ws)
+	}
+}
+
+// Acquire 租用一条上游连接（@0x100525ab0）。
+//
+// 三级决策：
+//  1. 会话粘性：prevResponseID 命中 sticky 索引，且连接身份 key 未漂移；
+//  2. 空闲复用：同 connectionKey 的空闲池取最近归还者（MRU）；
+//  3. 新拨号：经 transport 池的代理配置建立 WebSocket。
+//
+// 第二返回值为新拨号时的 WS 握手响应头（复用连接时为 nil），供上层
+// 透传给宿主作为响应头基底。
+// concurrency 为宿主下发的账号并发上限提示（ForwardRequestStart.
+// account_concurrency），透传给 transport 池作每主机连接数下限参考。
+// prevResponseID 为请求体中的 previous_response_id——上游把会话状态留在
+// 创建该 response 的连接上，因此续聊必须路由回同一条连接。
+func (p *Pool) Acquire(ctx context.Context, rawURL string, header http.Header,
+	accountID int64, concurrency int32, proxyURL, prevResponseID string) (*Lease, http.Header, error) {
+
+	if p == nil || p.transport == nil {
+		return nil, nil, errors.New("WebSocket 连接池未初始化")
+	}
+	httpClient, releaseTransport, proxyKey, err := p.transport.Acquire(accountID, concurrency, proxyURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer releaseTransport()
+
+	key := connectionKey(rawURL, proxyKey, accountID, header)
+
+	p.mu.Lock()
+	p.cleanupExpiredLocked(time.Now())
+
+	// ---- 路径 1：会话粘性命中 ----
+	if prevResponseID != "" {
+		sk := stickyKey(accountID, prevResponseID)
+		if c, ok := p.sticky[sk]; ok &&
+			!c.inUse && !c.removed && c.key == key {
+			c.inUse = true
+			p.checkoutLocked(c)
+			p.mu.Unlock()
+			return &Lease{pool: p, c: c}, nil, nil
+		}
+	}
+
+	// ---- 路径 2：空闲复用（MRU）----
+	if idle := p.idle[key]; len(idle) > 0 {
+		c := idle[len(idle)-1]
+		c.inUse = true
+		p.checkoutLocked(c)
+		p.mu.Unlock()
+		return &Lease{pool: p, c: c}, nil, nil
+	}
+	p.mu.Unlock()
+
+	// ---- 路径 3：新拨号 ----
+	cfg := p.config()
+	dialCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.DialTimeoutSeconds)*time.Second)
+	defer cancel()
+
+	hdr := make(http.Header, len(header))
+	for k, vv := range header {
+		hdr[k] = vv
+	}
+
+	wsConn, resp, err := websocket.Dial(dialCtx, rawURL, &websocket.DialOptions{
+		HTTPClient:      httpClient,
+		HTTPHeader:      hdr,
+		CompressionMode: websocket.CompressionNoContextTakeover, // @0x100526188 stur #1 → DialOptions+0x38
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	wsConn.SetReadLimit(cfg.MaxWebSocketMessageBytes) // @0x10052622c 原子写 readLimit
+
+	var handshake http.Header
+	if resp != nil && len(resp.Header) > 0 {
+		handshake = make(http.Header, len(resp.Header))
+		for k, vv := range resp.Header {
+			handshake[k] = append([]string(nil), vv...)
+		}
+	}
+
+	c := &conn{
+		ws:         wsConn,
+		key:        key,
+		acct:       accountID,
+		inUse:      true,
+		idleSince:  time.Now(),
+		stickyKeys: make(map[string]struct{}),
+	}
+	p.mu.Lock()
+	p.all[c] = struct{}{}
+	p.mu.Unlock()
+	return &Lease{pool: p, c: c}, handshake, nil
+}
+
+// checkoutLocked 从空闲簿记中切除连接（被内联进 Acquire 的两处 checkout 段）。
+func (p *Pool) checkoutLocked(c *conn) {
+	idle := p.idle[c.key]
+	for i, x := range idle {
+		if x == c {
+			idle = append(idle[:i], idle[i+1:]...)
+			break
+		}
+	}
+	if len(idle) == 0 {
+		delete(p.idle, c.key)
+	} else {
+		p.idle[c.key] = idle
+	}
+}
+
+// cleanupExpiredLocked 清理超时空闲连接（@0x100526900）。仅在 Acquire 入口
+// 惰性触发，无后台定时器。关闭在锁外以 goroutine 执行。
+func (p *Pool) cleanupExpiredLocked(now time.Time) {
+	timeout := time.Duration(p.cfg.IdleWebSocketTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		return
+	}
+	var expired []*conn
+	for c := range p.all {
+		if c.inUse || c.removed {
+			continue
+		}
+		if now.Sub(c.idleSince) > timeout {
+			expired = append(expired, c)
+		}
+	}
+	for _, c := range expired {
+		p.removeLocked(c)
+		go closeConn(c.ws)
+	}
+}
+
+// removeLocked 幂等摘除连接簿记（不关连接本身，@0x100526bc0）。
+func (p *Pool) removeLocked(c *conn) {
+	if c == nil || c.removed {
+		return
+	}
+	c.removed = true
+	delete(p.all, c)
+	if idle, ok := p.idle[c.key]; ok {
+		for i := len(idle) - 1; i >= 0; i-- {
+			if idle[i] == c {
+				idle = append(idle[:i], idle[i+1:]...)
+				break
+			}
+		}
+		if len(idle) == 0 {
+			delete(p.idle, c.key)
+		} else {
+			p.idle[c.key] = idle
+		}
+	}
+	for sk := range c.stickyKeys {
+		if cur, ok := p.sticky[sk]; ok && cur == c {
+			delete(p.sticky, sk)
+		}
+	}
+}
+
+// release 归还连接（@0x100526e40）。broken 时摘除并同步关闭；否则进入空闲池
+// 并（若有 sticky）登记粘性索引，随后立即裁剪该 key 的超额空闲。
+func (p *Pool) release(c *conn, sticky string, broken bool) {
+	if p == nil || c == nil {
+		return
+	}
+	p.mu.Lock()
+	if c.removed {
+		p.mu.Unlock()
+		return
+	}
+	if broken || p.cfg.MaxIdleWebSocketsPerAccount <= 0 {
+		p.removeLocked(c)
+		p.mu.Unlock()
+		closeConn(c.ws)
+		return
+	}
+	c.inUse = false
+	c.idleSince = time.Now()
+	p.idle[c.key] = append(p.idle[c.key], c)
+	if sk := strings.TrimSpace(sticky); sk != "" {
+		key := stickyKey(c.acct, sk)
+		p.sticky[key] = c
+		c.stickyKeys[key] = struct{}{}
+	}
+	p.pruneKeyLocked(c.key)
+	p.mu.Unlock()
+}
+
+// pruneKeyLocked 把同一 key 的空闲连接裁剪到上限以内，裁最久空闲者
+//（@0x1005271a0，sort.Slice 按 idleSince 升序取头部 excess 个）。
+func (p *Pool) pruneKeyLocked(key string) {
+	idle := p.idle[key]
+	max := p.cfg.MaxIdleWebSocketsPerAccount
+	if int64(len(idle)) <= int64(max) {
+		return
+	}
+	excess := len(idle) - int(max)
+	sorted := append([]*conn(nil), idle...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].idleSince.Before(sorted[j].idleSince)
+	})
+	for _, c := range sorted[:excess] {
+		p.removeLocked(c)
+		go closeConn(c.ws)
+	}
+}
+
+// Write 发送一条文本消息（@0x100527380）。
+func (l *Lease) Write(ctx context.Context, data []byte) error {
+	if l == nil || l.c == nil || l.c.ws == nil {
+		return errors.New("WebSocket 连接为空")
+	}
+	return l.c.ws.Write(ctx, websocket.MessageText, data)
+}
+
+// Read 读取一条上游消息（@0x100527440）。只接受文本/二进制帧。
+func (l *Lease) Read(ctx context.Context) ([]byte, error) {
+	if l == nil || l.c == nil || l.c.ws == nil {
+		return nil, errors.New("WebSocket 连接为空")
+	}
+	typ, data, err := l.c.ws.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if typ != websocket.MessageText && typ != websocket.MessageBinary {
+		return nil, errors.New("上游返回未知 WebSocket 帧")
+	}
+	return data, nil
+}
+
+// Release 归还连接；sticky 为本次会话粘性 key（可为空）。幂等。
+func (l *Lease) Release(sticky string) {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		l.pool.release(l.c, sticky, false)
+	})
+}
+
+// MarkBroken 标记连接损坏：摘除并关闭，不再复用。幂等，与 Release 互斥。
+func (l *Lease) MarkBroken() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		l.pool.release(l.c, "", true)
+	})
+}
+
+// connectionKey 生成连接身份指纹（@0x100527660）：
+//
+//	accountID|proxyKey|rawURL|hex(sha256(每个身份头 "小写名=TrimSpace(值)\n"))
+//
+// 不同出口代理、不同上游地址、不同客户端指纹各自分桶，永不混用。
+func connectionKey(rawURL, proxyKey string, accountID int64, header http.Header) string {
+	h := sha256.New()
+	for _, name := range connHeaders {
+		v := strings.TrimSpace(header.Get(name))
+		h.Write([]byte(strings.ToLower(name) + "=" + v + "\n"))
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	return strconv.FormatInt(accountID, 10) + "|" + proxyKey + "|" + rawURL + "|" + sum
+}
+
+// stickyKey 生成会话粘性 key（@0x100527980）。
+func stickyKey(accountID int64, responseID string) string {
+	return strconv.FormatInt(accountID, 10) + "|" + strings.TrimSpace(responseID)
+}
+
+// closeConn 优雅关闭（1000）后立即关闭底层连接（@0x100527a10）。
+func closeConn(ws *websocket.Conn) {
+	if ws == nil {
+		return
+	}
+	ws.Close(websocket.StatusCode(1000), "")
+	ws.CloseNow()
+}

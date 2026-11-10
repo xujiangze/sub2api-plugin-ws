@@ -1,0 +1,51 @@
+// Recovers function names + address ranges from a stripped Go binary's pclntab.
+package main
+
+import (
+	"debug/elf"
+	"debug/gosym"
+	"debug/macho"
+	"fmt"
+	"os"
+	"regexp"
+)
+
+func main() {
+	path := os.Args[1]
+	filter := regexp.MustCompile(os.Args[2])
+
+	var tab []byte
+	var textStart uint64
+
+	if f, err := macho.Open(path); err == nil {
+		if s := f.Section("__gopclntab"); s != nil {
+			tab, _ = s.Data()
+		}
+		if s := f.Section("__text"); s != nil {
+			textStart = s.Addr
+		}
+	} else if f, err := elf.Open(path); err == nil {
+		if s := f.Section(".gopclntab"); s != nil {
+			tab, _ = s.Data()
+		}
+		if s := f.Section(".text"); s != nil {
+			textStart = s.Addr
+		}
+	}
+	if tab == nil {
+		fmt.Fprintln(os.Stderr, "no pclntab found")
+		os.Exit(1)
+	}
+
+	lt := gosym.NewLineTable(tab, textStart)
+	t, err := gosym.NewTable(nil, lt)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "NewTable:", err)
+		os.Exit(1)
+	}
+	for _, fn := range t.Funcs {
+		if filter.MatchString(fn.Name) {
+			fmt.Printf("%#x-%#x %s\n", fn.Entry, fn.End, fn.Name)
+		}
+	}
+}

@@ -1,0 +1,43 @@
+(function () {
+  'use strict';
+  const bridge = window.Sub2APIPluginBridge;
+  const form = document.getElementById('config-form');
+  const status = document.getElementById('status');
+  const fixedRow = document.getElementById('fixed-proxy-row');
+  let current = {};
+  const numeric = ['dial_timeout_seconds','first_event_timeout_seconds','event_read_timeout_seconds','idle_websocket_timeout_seconds','max_idle_websockets_per_account','max_websocket_message_bytes'];
+  function setStatus(message, error) { status.textContent = message || ''; status.style.color = error ? '#dc2626' : ''; }
+  function readForm() {
+    const data = Object.assign({}, current);
+    const formData = new FormData(form);
+    for (const [key, value] of formData.entries()) data[key] = value;
+    data.websocket_enabled = form.websocket_enabled.checked;
+    data.http_fallback_before_first_event = form.http_fallback_before_first_event.checked;
+    for (const key of numeric) data[key] = Number(data[key]);
+    if (data.proxy_mode !== 'fixed') data.fixed_proxy_url = '';
+    return data;
+  }
+  function writeForm(data) {
+    current = data || {};
+    for (const [key, value] of Object.entries(current)) {
+      const element = form.elements[key];
+      if (!element) continue;
+      if (element.type === 'checkbox') element.checked = !!value;
+      else element.value = value == null ? '' : value;
+    }
+    fixedRow.hidden = form.proxy_mode.value !== 'fixed';
+  }
+  form.proxy_mode.addEventListener('change', () => { fixedRow.hidden = form.proxy_mode.value !== 'fixed'; });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault(); setStatus('正在保存…');
+    try { const result = await bridge.save(readForm()); writeForm(result.config || result.normalized_config || readForm()); setStatus('配置已保存'); bridge.resize(document.body.scrollHeight); }
+    catch (error) { setStatus(error.message, true); }
+  });
+  document.getElementById('test').addEventListener('click', async () => {
+    setStatus('正在测试…');
+    try { const result = await bridge.test(); setStatus(result.result ? result.result.message : '传输配置可用'); }
+    catch (error) { setStatus(error.message, true); }
+  });
+  bridge.ready();
+  bridge.load().then((result) => writeForm(result.config || result.normalized_config || {})).catch((error) => setStatus(error.message, true));
+}());

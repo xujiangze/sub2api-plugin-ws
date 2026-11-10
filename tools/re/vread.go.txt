@@ -1,0 +1,56 @@
+// Dump bytes at virtual addresses in a Mach-O/ELF Go binary.
+package main
+
+import (
+	"debug/elf"
+	"debug/macho"
+	"fmt"
+	"os"
+	"strconv"
+)
+
+func main() {
+	path := os.Args[1]
+	var read func(addr uint64, n int) []byte
+
+	if f, err := macho.Open(path); err == nil {
+		read = func(addr uint64, n int) []byte {
+			for _, s := range f.Sections {
+				if addr >= s.Addr && addr < s.Addr+s.Size {
+					off := int(addr - s.Addr)
+					if off+n > int(s.Size) {
+						n = int(s.Size) - off
+					}
+					b := make([]byte, n)
+					s.ReadAt(b, int64(off))
+					return b
+				}
+			}
+			return nil
+		}
+	} else if f, err := elf.Open(path); err == nil {
+		read = func(addr uint64, n int) []byte {
+			for _, s := range f.Sections {
+				if addr >= s.Addr && addr < s.Addr+s.Size {
+					off := int(addr - s.Addr)
+					if off+n > int(s.Size) {
+						n = int(s.Size) - off
+					}
+					b := make([]byte, n)
+					s.ReadAt(b, int64(off))
+					return b
+				}
+			}
+			return nil
+		}
+	} else {
+		fmt.Fprintln(os.Stderr, "open failed")
+		os.Exit(1)
+	}
+
+	for _, a := range os.Args[2:] {
+		addr, _ := strconv.ParseUint(a, 0, 64)
+		b := read(addr, 96)
+		fmt.Printf("%#x: %q\n", addr, string(b))
+	}
+}
