@@ -12,6 +12,10 @@ Responses 请求转成上游 WebSocket 以降低首字延迟。本文件只收�
 账号的流式 `/responses` 请求经上游 WebSocket v2 通道转发的工作模式。
 _Avoid_: WebSocket 加速（口语可用，文档不用）、VIP 通道
 
+**gWS**:
+管理端用量记录中，表示该次请求实际经过插件的上游 WS 通道的类型标记。
+HTTP 直转、首事件回退和宿主原生 WS 不属于 gWS；该标记不表示请求最终成功。
+
 **直转（passthrough）**:
 插件把请求按普通 HTTPS 原样转发给上游、不启用 WS 通道的路径。
 _Avoid_: 回退（回退专指 WS 失败后的重发行为，见下）

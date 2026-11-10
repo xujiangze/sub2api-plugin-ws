@@ -587,13 +587,17 @@ func receiveRequestBody(stream pluginv1.TransportPlugin_ForwardServer, expectBod
 
 // responseStart（@0x10052c3d0）：http.Response → proto Start 帧。
 func responseStart(resp *http.Response) *pluginv1.ForwardResponseStart {
+	headers := resp.Header.Clone()
+	// HTTP upstreams cannot attest plugin-generated WS transport metadata.
+	headers.Del("X-Sub2api-Upstream-Transport")
+	headers.Del("X-Sub2api-Plugin-Preflight-Sse")
 	return &pluginv1.ForwardResponseStart{
 		StatusCode:    int32(resp.StatusCode),
 		Status:        resp.Status,
 		Protocol:      resp.Proto,
 		ProtocolMajor: int32(resp.ProtoMajor),
 		ProtocolMinor: int32(resp.ProtoMinor),
-		Headers:       headersToProto(resp.Header),
+		Headers:       headersToProto(headers),
 		ContentLength: resp.ContentLength,
 	}
 }
