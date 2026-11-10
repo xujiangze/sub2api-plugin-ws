@@ -5,6 +5,17 @@ import (
 	"testing"
 )
 
+func TestDefaultsMatchOriginalBinary(t *testing.T) {
+	// 回归锚点：e2e 对照原版二进制的 normalized 输出（见 test/e2e）。
+	cfg := Default()
+	if cfg.MaxWebSocketMessageBytes != 16<<20 {
+		t.Errorf("max_websocket_message_bytes 默认应为 16 MiB，得到 %d", cfg.MaxWebSocketMessageBytes)
+	}
+	if cfg.MaxRequestBodyBytes != 256<<20 {
+		t.Errorf("max_request_body_bytes 默认应为 256 MiB，得到 %d", cfg.MaxRequestBodyBytes)
+	}
+}
+
 func TestParseWebSocketScopeDefaults(t *testing.T) {
 	cfg, _, err := Parse(nil)
 	if err != nil {

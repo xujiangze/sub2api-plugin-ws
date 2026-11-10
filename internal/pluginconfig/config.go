@@ -91,8 +91,8 @@ func Default() Config {
 		EventReadTimeoutSeconds:          300,
 		IdleWebSocketTimeoutSeconds:      90,
 		MaxIdleWebSocketsPerAccount:      2,
-		MaxWebSocketMessageBytes:         256 << 20, // 256 MiB
-		MaxRequestBodyBytes:              16 << 20,  // 16 MiB
+		MaxWebSocketMessageBytes:         16 << 20,  // 16 MiB（e2e 对照原版二进制确认；此前与分析文档一起抄反）
+		MaxRequestBodyBytes:              256 << 20, // 256 MiB
 		MaxCachedTransports:              5000,
 		MaxIdleConnections:               240,
 		MaxIdleConnectionsPerHost:        120,

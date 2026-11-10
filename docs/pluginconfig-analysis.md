@@ -18,8 +18,8 @@ type Config struct {                                    // 偏移    默认值(�
     EventReadTimeoutSeconds        int     `json:"event_read_timeout_seconds"`        // +0x18   300
     IdleWebSocketTimeoutSeconds    int     `json:"idle_websocket_timeout_seconds"`    // +0x20   90
     MaxIdleWebSocketsPerAccount    int     `json:"max_idle_websockets_per_account"`   // +0x28   2
-    MaxWebSocketMessageBytes       int64   `json:"max_websocket_message_bytes"`       // +0x30   256<<20
-    MaxRequestBodyBytes            int64   `json:"max_request_body_bytes"`            // +0x38   16<<20
+    MaxWebSocketMessageBytes       int64   `json:"max_websocket_message_bytes"`       // +0x30   16<<20
+    MaxRequestBodyBytes            int64   `json:"max_request_body_bytes"`            // +0x38   256<<20
     MaxCachedTransports            int     `json:"max_cached_transports"`             // +0x40   5000
     MaxIdleConnections             int     `json:"max_idle_connections"`              // +0x48   240
     MaxIdleConnectionsPerHost      int     `json:"max_idle_connections_per_host"`     // +0x50   120
@@ -298,8 +298,8 @@ func cloneHeaders(src map[string]string) map[string]string {
   "event_read_timeout_seconds": int,            // 0..3600，默认 300（0=不限）
   "idle_websocket_timeout_seconds": int,        // 0..3600，默认 90
   "max_idle_websockets_per_account": int,       // 0..128，默认 2
-  "max_websocket_message_bytes": int64,         // 1MiB..1GiB，默认 268435456
-  "max_request_body_bytes": int64,              // 1MiB..1GiB，默认 16777216
+  "max_websocket_message_bytes": int64,         // 1MiB..1GiB，默认 16777216
+  "max_request_body_bytes": int64,              // 1MiB..1GiB，默认 268435456
   "max_cached_transports": int,                 // 1..100000，默认 5000
   "max_idle_connections": int,                  // 1..100000，默认 240
   "max_idle_connections_per_host": int,         // 1..100000，默认 120
