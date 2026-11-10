@@ -37,11 +37,15 @@
   }
   form.proxy_mode.addEventListener('change', () => { fixedRow.hidden = form.proxy_mode.value !== 'fixed'; });
   form.websocket_scope.addEventListener('change', () => { wsAccountsRow.hidden = form.websocket_scope.value !== 'allowlist'; });
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault(); setStatus('正在保存…');
-    try { const result = await bridge.save(readForm()); writeForm(result.config || result.normalized_config || readForm()); setStatus('配置已保存'); bridge.resize(document.body.scrollHeight); }
-    catch (error) { setStatus(error.message, true); }
-  });
+  // 宿主 iframe 的 sandbox 不含 allow-forms，submit 事件不会触发
+  // （PluginsView.vue: sandbox="allow-scripts"），保存走 click 通道。
+  function saveConfig() {
+    setStatus('正在保存…');
+    bridge.save(readForm())
+      .then((result) => { writeForm(result.config || result.normalized_config || readForm()); setStatus('配置已保存'); bridge.resize(document.body.scrollHeight); })
+      .catch((error) => setStatus(error.message, true));
+  }
+  document.getElementById('save').addEventListener('click', saveConfig);
   document.getElementById('test').addEventListener('click', async () => {
     setStatus('正在测试…');
     try { const result = await bridge.test(); setStatus(result.result ? result.result.message : '传输配置可用'); }

@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "local.sub2api.openai-ws-sse-accelerator",
   "name": "Sub2API OpenAI OAuth WS + SSE 加速器",
-  "version": "0.3.0",
-  "description": "将 OpenAI OAuth 流式 Responses 请求转换为上游 WebSocket v2，并将 SSE 前置元数据事件立即透传；API Key 流程不受影响。v0.3.0：支持按账号开启 WS（websocket_scope + websocket_accounts）。",
+  "version": "0.3.1",
+  "description": "将 OpenAI OAuth 流式 Responses 请求转换为上游 WebSocket v2，并将 SSE 前置元数据事件立即透传；API Key 流程不受影响。v0.3.0：支持按账号开启 WS（websocket_scope + websocket_accounts）；v0.3.1：修复宿主沙箱 iframe 下保存按钮无响应。",
   "author": "Sub2API",
   "requires": {
     "plugin_protocol": 1,
