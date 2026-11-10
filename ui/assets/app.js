@@ -4,9 +4,13 @@
   const form = document.getElementById('config-form');
   const status = document.getElementById('status');
   const fixedRow = document.getElementById('fixed-proxy-row');
+  const wsAccountsRow = document.getElementById('ws-accounts-row');
   let current = {};
   const numeric = ['dial_timeout_seconds','first_event_timeout_seconds','event_read_timeout_seconds','idle_websocket_timeout_seconds','max_idle_websockets_per_account','max_websocket_message_bytes'];
   function setStatus(message, error) { status.textContent = message || ''; status.style.color = error ? '#dc2626' : ''; }
+  function parseAccountIDs(text) {
+    return String(text == null ? '' : text).split(/[\s,，;；]+/).filter(Boolean).map(Number).filter(Number.isInteger);
+  }
   function readForm() {
     const data = Object.assign({}, current);
     const formData = new FormData(form);
@@ -14,7 +18,9 @@
     data.websocket_enabled = form.websocket_enabled.checked;
     data.http_fallback_before_first_event = form.http_fallback_before_first_event.checked;
     for (const key of numeric) data[key] = Number(data[key]);
+    data.websocket_accounts = parseAccountIDs(form.websocket_accounts.value);
     if (data.proxy_mode !== 'fixed') data.fixed_proxy_url = '';
+    if (data.websocket_scope !== 'allowlist') data.websocket_accounts = [];
     return data;
   }
   function writeForm(data) {
@@ -23,11 +29,14 @@
       const element = form.elements[key];
       if (!element) continue;
       if (element.type === 'checkbox') element.checked = !!value;
+      else if (key === 'websocket_accounts') element.value = Array.isArray(value) ? value.join(',') : (value || '');
       else element.value = value == null ? '' : value;
     }
     fixedRow.hidden = form.proxy_mode.value !== 'fixed';
+    wsAccountsRow.hidden = form.websocket_scope.value !== 'allowlist';
   }
   form.proxy_mode.addEventListener('change', () => { fixedRow.hidden = form.proxy_mode.value !== 'fixed'; });
+  form.websocket_scope.addEventListener('change', () => { wsAccountsRow.hidden = form.websocket_scope.value !== 'allowlist'; });
   form.addEventListener('submit', async (event) => {
     event.preventDefault(); setStatus('正在保存…');
     try { const result = await bridge.save(readForm()); writeForm(result.config || result.normalized_config || readForm()); setStatus('配置已保存'); bridge.resize(document.body.scrollHeight); }

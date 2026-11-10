@@ -4,6 +4,20 @@
 `yescode-openai-oauth-transport-v1`）的**反汇编逆向还原**，目标是尽可能重建可读、
 可编译、行为等价的源码。
 
+## v0.3.0 本分支扩展：按账号开启 WS
+
+在还原基础上新增账号级 WS 开关（设计见 `docs/adr/0001-*.md`，术语见
+`CONTEXT.md`），**完全在插件内实现，不改宿主**：
+
+- `websocket_scope`: `"all"`（默认，全部账号可用 WS，行为同 0.2.2）或
+  `"allowlist"`（仅名单内账号）
+- `websocket_accounts`: 账号 ID 数组；`allowlist` 模式下空名单 = 无人走 WS
+  （fail-closed）；名单外账号的请求经插件直转（普通 HTTPS）
+- 在插件配置页（UI）直接编辑；回滚 = 切回 `all` 或禁用插件绑定
+
+注意：新增字段与原版商业二进制**互不兼容**（原版 `DisallowUnknownFields`
+会拒收含新字段的配置 JSON），本仓库自此为独立分支。
+
 ## 逆向结论速览
 
 插件把 OpenAI OAuth 账号的流式 `POST /v1/responses` 请求转换为上游

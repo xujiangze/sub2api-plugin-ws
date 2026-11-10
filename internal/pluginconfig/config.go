@@ -47,6 +47,11 @@ type Config struct {
 	ProxyMode     string            `json:"proxy_mode"`       // +0x80
 	FixedProxyURL string            `json:"fixed_proxy_url"`  // +0x90
 	ExtraHeaders  map[string]string `json:"extra_headers"`    // +0xa0
+
+	// 以下为 v0.3.0 本分支扩展（ADR-0001），不属于原版二进制布局：
+	// 账号级 WS 开关在插件层实现，见 eligibleForWebSocket 的调用方。
+	WebSocketScope    string  `json:"websocket_scope"`    // "all" | "allowlist"
+	WebSocketAccounts []int64 `json:"websocket_accounts"` // allowlist 模式下允许 WS 的宿主账号 ID
 }
 
 // rawConfig 全部为指针字段：nil 表示用户未设置，用于区分"未出现"与"零值"。
@@ -71,6 +76,8 @@ type rawConfig struct {
 	ProxyMode                    *string `json:"proxy_mode"`
 	FixedProxyURL                *string `json:"fixed_proxy_url"`
 	ExtraHeaders                 map[string]string `json:"extra_headers"`
+	WebSocketScope               *string `json:"websocket_scope"`
+	WebSocketAccounts            []int64 `json:"websocket_accounts"`
 }
 
 // Default 返回默认配置。
@@ -97,6 +104,8 @@ func Default() Config {
 		ProxyMode:                        "account",
 		FixedProxyURL:                    "",
 		ExtraHeaders:                     map[string]string{},
+		WebSocketScope:                   "all",
+		WebSocketAccounts:                []int64{},
 	}
 }
 
@@ -195,6 +204,12 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 	if raw.ExtraHeaders != nil {
 		cfg.ExtraHeaders = cloneHeaders(raw.ExtraHeaders)
 	}
+	if raw.WebSocketScope != nil {
+		cfg.WebSocketScope = strings.ToLower(strings.TrimSpace(*raw.WebSocketScope))
+	}
+	if raw.WebSocketAccounts != nil {
+		cfg.WebSocketAccounts = append([]int64(nil), raw.WebSocketAccounts...)
+	}
 }
 
 // Validate 校验配置（@0x100513200，错误文案逐字节对齐二进制）。
@@ -241,6 +256,27 @@ func (c Config) Validate() error {
 	default:
 		return errors.New("proxy_mode 只能是 account、disabled 或 fixed")
 	}
+	switch c.WebSocketScope {
+	case "all", "allowlist":
+	default:
+		return errors.New("websocket_scope 只能是 all 或 allowlist")
+	}
+	if c.WebSocketScope == "all" && len(c.WebSocketAccounts) > 0 {
+		return errors.New("websocket_scope=all 时不允许设置 websocket_accounts")
+	}
+	if len(c.WebSocketAccounts) > 1024 {
+		return errors.New("websocket_accounts 最多 1024 个账号")
+	}
+	seen := make(map[int64]struct{}, len(c.WebSocketAccounts))
+	for _, id := range c.WebSocketAccounts {
+		if id <= 0 {
+			return errors.New("websocket_accounts 中的账号 ID 必须为正整数")
+		}
+		if _, dup := seen[id]; dup {
+			return errors.New("websocket_accounts 中的账号 ID 重复")
+		}
+		seen[id] = struct{}{}
+	}
 	if c.ProxyMode == "fixed" {
 		if _, err := ParseProxyURL(c.FixedProxyURL); err != nil {
 			return fmt.Errorf("fixed_proxy_url: %w", err)
@@ -258,6 +294,20 @@ func (c Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// WSAccountAllowed 判断账号是否允许使用 WS 传输（v0.3.0 扩展）。
+// scope=all 时全部允许；allowlist 时仅名单内账号允许（空名单 = 无人）。
+func (c Config) WSAccountAllowed(accountID int64) bool {
+	if c.WebSocketScope != "allowlist" {
+		return true
+	}
+	for _, id := range c.WebSocketAccounts {
+		if id == accountID {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveProxy 按代理模式解析出站代理。

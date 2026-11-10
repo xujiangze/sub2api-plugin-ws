@@ -15,6 +15,13 @@
         <h2>传输加速</h2>
         <label class="check"><input name="websocket_enabled" type="checkbox"> 启用上游 WebSocket v2</label>
         <label class="check"><input name="http_fallback_before_first_event" type="checkbox"> 首事件前失败时回退 HTTP</label>
+        <label>WS 适用范围
+          <select name="websocket_scope">
+            <option value="all">全部账号</option>
+            <option value="allowlist">仅名单内账号</option>
+          </select>
+        </label>
+        <label id="ws-accounts-row">WS 账号名单（宿主账号 ID）<input name="websocket_accounts" placeholder="如：1, 15, 42（后台账号列表的 ID，逗号或换行分隔）"></label>
         <label>出站代理模式
           <select name="proxy_mode">
             <option value="account">跟随账号代理</option>
