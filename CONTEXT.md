@@ -32,11 +32,13 @@ WS 请求在收到首个上游事件之前失败时，插件透明改走直转�
 
 **WS 范围（websocket scope）**:
 插件配置中声明哪些账号可用 WS 模式的开关：`all`（全部）或 `allowlist`（仅名单）。
+候选账号限于 OpenAI OAuth 账号，"全部"不含其他平台或认证类型。
 _Avoid_: 灰度开关（灰度是手段不是字段名）
 
 **账号名单（allowlist）**:
 `websocket_accounts` 中显式列出、允许使用 WS 模式的宿主账号 ID 集合。
 名单语义是排他的：`allowlist` 模式下不在名单内的账号一律直转。
+名单只对 OpenAI OAuth 账号有意义，其他类型账号的 ID 即使写入也不生效。
 _Avoid_: 白名单（中英混排不统一）、灰度名单
 
 ### 层次

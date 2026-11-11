@@ -9,10 +9,14 @@
 在还原基础上新增账号级 WS 开关（设计见 `docs/adr/0001-*.md`，术语见
 `CONTEXT.md`），**完全在插件内实现，不改宿主**：
 
-- `websocket_scope`: `"all"`（默认，全部账号可用 WS，行为同 0.2.2）或
-  `"allowlist"`（仅名单内账号）
+- `websocket_scope`: `"all"`（默认，全部 OpenAI OAuth 账号可用 WS，行为同 0.2.2）或
+  `"allowlist"`（仅名单内的 OpenAI OAuth 账号）
 - `websocket_accounts`: 账号 ID 数组；`allowlist` 模式下空名单 = 无人走 WS
   （fail-closed）；名单外账号的请求经插件直转（普通 HTTPS）
+
+插件能力本身限定 `openai` 平台、`oauth` 账号类型（`openai.oauth.outbound_transport.v1`），
+上述“全部”“名单”均只指 OpenAI OAuth 账号；其他平台或认证类型（如 API Key）的流量
+不会进入本插件，写入名单也不生效。
 - 在插件配置页（UI）直接编辑；回滚 = 切回 `all` 或禁用插件绑定
 
 注意：新增字段与原版商业二进制**互不兼容**（原版 `DisallowUnknownFields`
@@ -24,6 +28,16 @@
 HTTP 直转与回退保留原类型，宿主原生 WS 仍显示 `WS`，历史记录不变。
 此功能需要更新宿主后端、前端并应用数据库迁移，单独更新插件包不会改变页面。
 字段语义、部署和验证方法见 [gWS 用量记录说明](docs/usage-gws.md)。
+
+## v0.3.6：明确 WS 范围仅限 OpenAI OAuth 账号（纯文案）
+
+转发行为一直限定 `openai` 平台、`oauth` 账号类型（不符即 `PLUGIN_SCOPE_MISMATCH`），
+本版只消除“全部账号”的文案歧义，无任何行为变更：
+
+- 配置页“WS 适用范围”选项改为“全部 OpenAI OAuth 账号 / 仅名单内 OpenAI OAuth 账号”，
+  名单输入注明其他类型账号填入不生效；
+- README 与 `CONTEXT.md` 术语（WS 范围、账号名单）同步限定范围；
+- `WSAccountAllowed`、`eligibleForWebSocket` 注释补充同一前提。
 
 ## v0.3.5：多子代理连接隔离与超时边界
 
@@ -38,7 +52,7 @@ HTTP 直转与回退保留原类型，宿主原生 WS 仍显示 `WS`，历史记
 
 已覆盖真实 WS 多子代理并发/交错续轮，以及虚拟时钟下的 30 分钟活跃事件流；这些测试确认连接隔离与超时行为，不保证上游 prompt cache 命中比例。
 
-详细修复与部署说明见 [v0.3.5 修复记录](docs/修复记录-v0.3.5-多子代理会话隔离.md)。
+详细修复与部署说明见 [v0.3.5 修复记录](docs/修复记录-v0.3.5-多子代理会话隔离.md)。多任务场景的“每身份桶空闲 WS = 4、空闲超时 = 900 秒”建议及适用条件见 [WS 连接池配置笔记](docs/WS连接池配置笔记.md)。
 
 ## v0.3.4：修复 WS 流必然在 `response.created` 处失败（真实根因）
 

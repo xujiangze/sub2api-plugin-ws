@@ -301,6 +301,8 @@ func (c Config) Validate() error {
 
 // WSAccountAllowed 判断账号是否允许使用 WS 传输（v0.3.0 扩展）。
 // scope=all 时全部允许；allowlist 时仅名单内账号允许（空名单 = 无人）。
+// "全部/名单"都只在 OpenAI OAuth 账号范围内有意义——非该类型的请求
+// 在 Forward 入口即被拒绝（PLUGIN_SCOPE_MISMATCH），不会走到这里。
 func (c Config) WSAccountAllowed(accountID int64) bool {
 	if c.WebSocketScope != "allowlist" {
 		return true
