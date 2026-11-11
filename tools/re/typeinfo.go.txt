@@ -1,0 +1,191 @@
+// typeinfo — 解析被剥离符号的 Mach-O Go 二进制中的运行时类型元数据：
+// itab（接口实现关系）、structType（字段名/偏移/类型/json tag）。
+//
+// 用法（复制为 main.go 后）:
+//
+//	go run typeinfo.go <binary> 'i:<itab地址>' 't:<类型地址>' 'q:<任意地址u64>'
+//
+// 例（v0.2.2 原版，定位 parseEvent 解码结构）:
+//
+//	go run typeinfo.go plugin \
+//	  i:0x100c76ce0                 # → inter=jsonopts.Options type=*jsonopts.Struct
+//	                                 #   （证明 Unmarshal 第三参是默认选项，无特殊行为）
+//	  t:0x100b87500                 # → struct{ Type string `json:"type"`;
+//	                                 #      Response struct{ ID string `json:"id"` } `json:"response"` }
+//
+// 原理（Go 1.27 arm64）:
+//   - moduledata 按「首字段 == __gopclntab 地址 且 +176 处指向 __text」扫描数据段定位；
+//   - rtype: +20 tflag, +23 kind, +40 str(name偏移, 基于 typesBase);
+//   - structType: +56 fields 指针, +64 字段数; 每字段 24 字节 = name指针+类型指针+偏移;
+//   - name 编码: [flags][varint长度][字节...]，flags&2 表示携带 tag，
+//     紧跟 [varint长度][tag 字节...]。
+//
+// 教训背景：v0.3.4 之前手工只还原到「两个 string 字段 + json tag」，
+// 没展开字段类型指针，把嵌套 struct{ID string} 误当 string——
+// struct{string,string} 与 struct{string,struct{string}} 都是 0x20 字节，
+// 大小区分不了布局，必须解析到叶子类型（见 docs/修复记录-v0.3.4-*）。
+package main
+
+import (
+	"debug/macho"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"strconv"
+)
+
+var f *macho.File
+var typesBase uint64
+
+func sec(addr uint64) *macho.Section {
+	for _, s := range f.Sections {
+		if addr >= s.Addr && addr < s.Addr+s.Size {
+			return s
+		}
+	}
+	return nil
+}
+
+func read(addr uint64, n int) []byte {
+	b := make([]byte, n)
+	s := sec(addr)
+	if s == nil || s.Offset == 0 {
+		return b
+	}
+	off := addr - s.Addr
+	if off+uint64(n) > s.Size {
+		n = int(s.Size - off)
+	}
+	s.ReadAt(b[:n], int64(off))
+	return b
+}
+
+func u64(a uint64) uint64 { return binary.LittleEndian.Uint64(read(a, 8)) }
+func u32(a uint64) uint32 { return binary.LittleEndian.Uint32(read(a, 4)) }
+func u8(a uint64) byte    { return read(a, 1)[0] }
+
+func varint(a uint64) (int, int) {
+	v, n := 0, 0
+	for i := 0; ; i++ {
+		b := u8(a + uint64(i))
+		v += int(b&0x7f) << (7 * i)
+		n++
+		if b&0x80 == 0 {
+			return v, n
+		}
+	}
+}
+
+// name 解码 name 指针：返回 (字段名, json tag)。
+func name(p uint64) (string, string) {
+	if p == 0 {
+		return "", ""
+	}
+	flags := u8(p)
+	l, n := varint(p + 1)
+	nm := string(read(p+1+uint64(n), l))
+	tag := ""
+	if flags&2 != 0 {
+		tp := p + 1 + uint64(n) + uint64(l)
+		tl, tn := varint(tp)
+		tag = string(read(tp+uint64(tn), tl))
+	}
+	return nm, tag
+}
+
+var kinds = []string{"invalid", "bool", "int", "int8", "int16", "int32", "int64",
+	"uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "float32",
+	"float64", "complex64", "complex128", "array", "chan", "func",
+	"interface", "map", "ptr", "slice", "string", "struct", "unsafe.Pointer"}
+
+func typeName(t uint64) (string, string) {
+	str := int32(u32(t + 40))
+	tflag := u8(t + 20)
+	nm, _ := name(typesBase + uint64(int64(str)))
+	if tflag&2 != 0 && len(nm) > 0 && nm[0] == '*' { // tflag&2: 名称共享前缀
+		nm = nm[1:]
+	}
+	k := int(u8(t+23) & 0x1f)
+	kn := "?"
+	if k < len(kinds) {
+		kn = kinds[k]
+	}
+	return nm, kn
+}
+
+func dumpType(t uint64, indent string) {
+	nm, kn := typeName(t)
+	fmt.Printf("%stype@%#x name=%q kind=%s size=%#x\n", indent, t, nm, kn, u64(t))
+	switch kn {
+	case "ptr":
+		dumpType(u64(t+48), indent+"  elem: ")
+	case "struct":
+		fp, fl := u64(t+56), u64(t+64)
+		for i := uint64(0); i < fl; i++ {
+			fa := fp + i*24
+			fn, tag := name(u64(fa))
+			ft := u64(fa + 8)
+			fnm, fkn := typeName(ft)
+			fmt.Printf("%s  field[%d] %s off=%#x type=%q(%s) tag=%q\n",
+				indent, i, fn, u64(fa+16), fnm, fkn, tag)
+			if fkn == "struct" { // 嵌套 struct 必须展开——见文件头教训
+				dumpType(ft, indent+"    ")
+			}
+		}
+	}
+}
+
+func main() {
+	var err error
+	f, err = macho.Open(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	var pcln uint64
+	for _, s := range f.Sections {
+		if s.Name == "__gopclntab" {
+			pcln = s.Addr
+		}
+	}
+	// 扫描数据段找 moduledata：首字段指向 pclntab，+176（text 段指针）落在 __text
+	var md uint64
+	for _, s := range f.Sections {
+		if s.Offset == 0 || s.Name == "__gopclntab" || s.Name == "__text" {
+			continue
+		}
+		b := make([]byte, s.Size)
+		s.ReadAt(b, 0)
+		for i := 0; i+8 <= len(b); i += 8 {
+			if binary.LittleEndian.Uint64(b[i:]) != pcln {
+				continue
+			}
+			cand := s.Addr + uint64(i)
+			if t := u64(cand + 176); t != 0 && sec(t) != nil && sec(t).Name == "__text" {
+				md = cand
+			}
+		}
+	}
+	typesBase = u64(md + 296)
+	fmt.Printf("pclntab=%#x moduledata=%#x types=%#x\n", pcln, md, typesBase)
+
+	for _, a := range os.Args[2:] {
+		mode, addrS := a[:2], a[2:]
+		addr, _ := strconv.ParseUint(addrS, 0, 64)
+		s := sec(addr)
+		sn := "?"
+		if s != nil {
+			sn = s.Name
+		}
+		switch mode {
+		case "i:": // itab: +0 接口类型, +8 具体类型, +24 起方法表
+			in, _ := typeName(u64(addr))
+			tn, _ := typeName(u64(addr + 8))
+			fmt.Printf("itab@%#x [%s]: inter=%q type=%q fun0=%#x\n", addr, sn, in, tn, u64(addr+24))
+		case "t:":
+			fmt.Printf("[%s] ", sn)
+			dumpType(addr, "")
+		case "q:":
+			fmt.Printf("u64@%#x [%s] = %#x\n", addr, sn, u64(addr))
+		}
+	}
+}

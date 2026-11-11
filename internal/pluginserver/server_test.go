@@ -1,11 +1,37 @@
 package pluginserver
 
 import (
+	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"google.golang.org/protobuf/proto"
 
 	pluginv1 "github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/pkg/pluginapi/v1"
 	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/pluginconfig"
 )
+
+// proto3 string 字段拒绝非法 UTF-8：截断切开多字节字符时错误帧会 Marshal
+// 失败、被静默丢弃，宿主只能看到没有原因的断流。
+func TestPublicErrorKeepsValidUTF8(t *testing.T) {
+	long := errors.New(strings.Repeat("断", 200)) // 600 字节，第 512 字节落在字符中间
+	frame := func(msg string) *pluginv1.ForwardResponse {
+		return &pluginv1.ForwardResponse{Frame: &pluginv1.ForwardResponse_Error{
+			Error: &pluginv1.ForwardResponseError{Code: "PLUGIN_WS_STREAM", Message: msg},
+		}}
+	}
+	if _, err := proto.Marshal(frame(long.Error()[:512])); err == nil {
+		t.Fatal("前提不成立：残缺 UTF-8 本应让错误帧 Marshal 失败")
+	}
+	msg := publicError(long)
+	if len(msg) > 512 || !utf8.ValidString(msg) {
+		t.Fatalf("publicError 结果须 ≤512 字节且为合法 UTF-8，得到 %d 字节 valid=%v", len(msg), utf8.ValidString(msg))
+	}
+	if _, err := proto.Marshal(frame(msg)); err != nil {
+		t.Fatalf("清洗后的错误帧应可 Marshal: %v", err)
+	}
+}
 
 func wsStart(accountID int64) *pluginv1.ForwardRequestStart {
 	return &pluginv1.ForwardRequestStart{

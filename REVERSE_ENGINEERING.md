@@ -56,7 +56,8 @@ dep   google.golang.org/grpc         v1.82.1  ...
    专用）、以 RawMessage 注入 `"type":"response.create"`、提取
    `previous_response_id`
 5. **回流**（`parseEvent`+`sendSSEEvent`）：每条 WS 消息要求
-   `{"type":..., "response":"resp_..."}`，包成 `data: {json}\n\n` SSE 帧
+   `{"type":..., "response":{"id":"resp_..."}}`（`response` 是对象，
+   `response.id` 用于会话粘性），包成 `data: {json}\n\n` SSE 帧
    （**无 `event:` 行**）立即下传；6 种终态（含 canceled 两种拼写）结束，
    仅 `response.completed`/`response.done` 允许连接回池
 6. **提速本质**：每账号空闲 WS 连接池（身份指纹 = 账号×代理×URL×9 头
@@ -74,7 +75,7 @@ dep   google.golang.org/grpc         v1.82.1  ...
 | 5. 调用注释 | 自制 adrp+add 解析器对齐 pclntab 地址（tool/annotate.py） | `disasm/*.annot.s`（552 调用点） |
 | 6. 字符串常量 | 虚地址→文件偏移读取（tool/vread.go） | 全部中文错误串/头名/协议常量 |
 | 7. 内联常量 | MOVK 立即数按小端解码（".completed"、`"data: "` 等） | 终态集合、SSE 帧格式 |
-| 8. 类型元数据 | 手工解析 rtype/structType/name 编码（含 json tag） | Config 20 字段、parseEvent 第二字段 `json:"response"` |
+| 8. 类型元数据 | 手工解析 rtype/structType/name 编码（含 json tag） | Config 20 字段、parseEvent 第二字段 `Response struct{ID string "json:\"id\""} "json:\"response\""`（v0.3.4 更正：早期误记为 string） |
 | 9. 库源码对照 | GOMODCACHE 中 coder/websocket 源码 | DialOptions+0x38=压缩模式、SetReadLimit |
 | 10. 等价验证 | go-plugin 客户端 harness 拉起还原版 | gRPC 全部配置面 RPC 正确应答 |
 

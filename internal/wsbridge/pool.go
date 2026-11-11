@@ -25,14 +25,16 @@ import (
 	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/transport"
 )
 
-// connHeaders 是参与「连接身份指纹」的请求头（@0x1005276c8 栈上表，顺序一致）。
-// 这 9 个头是 OpenAI 上游判定连接/会话身份的输入：鉴权、账号、Codex 客户端
-// 指纹、会话与对话标识、beta 通道。
+// connHeaders 是严格匹配的握手身份头。下划线会话头与连字符头是
+// 不同的 HTTP 字段；路由提示另由 RequestScope 检查省略兼容性。
 var connHeaders = [...]string{
 	"Authorization",
 	"Chatgpt-Account-Id",
 	"Session-Id",
 	"Conversation-Id",
+	"Session_id",
+	"Conversation_id",
+	"Thread-Id",
 	"X-Codex-Installation-Id",
 	"X-Codex-Window-Id",
 	"User-Agent",
@@ -40,34 +42,36 @@ var connHeaders = [...]string{
 	"Openai-Beta",
 }
 
-// conn 是池化的单条上游 WebSocket 连接（72 字节，@0x100526260 mallocgc(0x48)）。
+// conn 保存 WS 与连接身份；标注的原版偏移仅用于对照逆向记录。
 type conn struct {
 	ws   *websocket.Conn // +0x00
 	key  string          // +0x08/+0x10 connectionKey
 	acct int64           // +0x18 账号 ID（stickyKey 用）
 
-	inUse     bool   // +0x20 取出时置位，归还时清除
-	removed   bool   // +0x21 幂等摘除标志
+	inUse     bool      // +0x20 取出时置位，归还时清除
+	removed   bool      // +0x21 幂等摘除标志
 	idleSince time.Time // +0x28 归还时间（过期判定与 LRU 裁剪依据）
 
 	stickyKeys map[string]struct{} // +0x40 反向索引：本连接承接的粘性 key
+	baseKey    string
+	scope      RequestScope
 }
 
 // Pool 是按连接身份指纹分桶的 WebSocket 连接池。
 type Pool struct {
-	mu        sync.Mutex                    // +0x00
-	cfg       pluginconfig.Config           // +0x08 .. +0xaf（内嵌 168 字节值拷贝）
-	transport *transport.Pool               // +0xb0 出站 HTTP 传输池（WS 拨号复用其代理）
-	idle      map[string][]*conn            // +0xb8 connectionKey → 空闲连接（尾部为最近归还）
-	sticky    map[string]*conn              // +0xc0 stickyKey → 连接（会话亲和）
-	all       map[*conn]struct{}            // +0xc8 全量簿记（过期清理遍历用）
+	mu        sync.Mutex          // +0x00
+	cfg       pluginconfig.Config // +0x08 .. +0xaf（内嵌 168 字节值拷贝）
+	transport *transport.Pool     // +0xb0 出站 HTTP 传输池（WS 拨号复用其代理）
+	idle      map[string][]*conn  // +0xb8 connectionKey → 空闲连接（尾部为最近归还）
+	sticky    map[string]*conn    // +0xc0 stickyKey → 连接（会话亲和）
+	all       map[*conn]struct{}  // +0xc8 全量簿记（过期清理遍历用）
 }
 
 // Lease 是一次连接租用。Release 与 MarkBroken 共用 once，先到者生效。
 type Lease struct {
-	pool *Pool      // +0x00
-	c    *conn      // +0x08
-	once sync.Once  // +0x10
+	pool *Pool     // +0x00
+	c    *conn     // +0x08
+	once sync.Once // +0x10
 }
 
 // New 创建连接池。
@@ -122,8 +126,10 @@ func (p *Pool) Apply(cfg pluginconfig.Config) {
 // account_concurrency），透传给 transport 池作每主机连接数下限参考。
 // prevResponseID 为请求体中的 previous_response_id——上游把会话状态留在
 // 创建该 response 的连接上，因此续聊必须路由回同一条连接。
+// requestScope 隔离模型、缓存与子线程；精确 previous 命中可继承省略字段，
+// 显式冲突的字段仍须拒绝。
 func (p *Pool) Acquire(ctx context.Context, rawURL string, header http.Header,
-	accountID int64, concurrency int32, proxyURL, prevResponseID string) (*Lease, http.Header, error) {
+	accountID int64, concurrency int32, proxyURL, prevResponseID string, requestScope RequestScope) (*Lease, http.Header, error) {
 
 	if p == nil || p.transport == nil {
 		return nil, nil, errors.New("WebSocket 连接池未初始化")
@@ -134,7 +140,9 @@ func (p *Pool) Acquire(ctx context.Context, rawURL string, header http.Header,
 	}
 	defer releaseTransport()
 
-	key := connectionKey(rawURL, proxyKey, accountID, header)
+	requestScope = requestScope.withRoutingHint(header.Values("X-Codex-Routing-Hint"))
+	baseKey := connectionBaseKey(rawURL, proxyKey, accountID, header)
+	key := scopedConnectionKey(baseKey, requestScope)
 
 	p.mu.Lock()
 	p.cleanupExpiredLocked(time.Now())
@@ -143,7 +151,7 @@ func (p *Pool) Acquire(ctx context.Context, rawURL string, header http.Header,
 	if prevResponseID != "" {
 		sk := stickyKey(accountID, prevResponseID)
 		if c, ok := p.sticky[sk]; ok &&
-			!c.inUse && !c.removed && c.key == key {
+			!c.inUse && !c.removed && c.baseKey == baseKey && requestScope.compatibleWith(c.scope) {
 			c.inUse = true
 			p.checkoutLocked(c)
 			p.mu.Unlock()
@@ -196,6 +204,8 @@ func (p *Pool) Acquire(ctx context.Context, rawURL string, header http.Header,
 		inUse:      true,
 		idleSince:  time.Now(),
 		stickyKeys: make(map[string]struct{}),
+		baseKey:    baseKey,
+		scope:      requestScope,
 	}
 	p.mu.Lock()
 	p.all[c] = struct{}{}
@@ -298,7 +308,7 @@ func (p *Pool) release(c *conn, sticky string, broken bool) {
 }
 
 // pruneKeyLocked 把同一 key 的空闲连接裁剪到上限以内，裁最久空闲者
-//（@0x1005271a0，sort.Slice 按 idleSince 升序取头部 excess 个）。
+// （@0x1005271a0，sort.Slice 按 idleSince 升序取头部 excess 个）。
 func (p *Pool) pruneKeyLocked(key string) {
 	idle := p.idle[key]
 	max := p.cfg.MaxIdleWebSocketsPerAccount
@@ -359,19 +369,35 @@ func (l *Lease) MarkBroken() {
 	})
 }
 
-// connectionKey 生成连接身份指纹（@0x100527660）：
-//
-//	accountID|proxyKey|rawURL|hex(sha256(每个身份头 "小写名=TrimSpace(值)\n"))
-//
-// 不同出口代理、不同上游地址、不同客户端指纹各自分桶，永不混用。
-func connectionKey(rawURL, proxyKey string, accountID int64, header http.Header) string {
+// connectionKey 的身份头使用长度前缀编码，稳定请求字段和路由提示
+// 使用摘要；不同账号、代理和上游地址各自分桶。
+func connectionKey(rawURL, proxyKey string, accountID int64, header http.Header, requestScope RequestScope) string {
+	requestScope = requestScope.withRoutingHint(header.Values("X-Codex-Routing-Hint"))
+	return scopedConnectionKey(connectionBaseKey(rawURL, proxyKey, accountID, header), requestScope)
+}
+
+func connectionBaseKey(rawURL, proxyKey string, accountID int64, header http.Header) string {
 	h := sha256.New()
 	for _, name := range connHeaders {
-		v := strings.TrimSpace(header.Get(name))
-		h.Write([]byte(strings.ToLower(name) + "=" + v + "\n"))
+		for _, value := range header.Values(name) {
+			v := strings.TrimSpace(value)
+			h.Write([]byte(strings.ToLower(name) + ":" + strconv.Itoa(len(v)) + ":" + v + "\n"))
+		}
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	return strconv.FormatInt(accountID, 10) + "|" + proxyKey + "|" + rawURL + "|" + sum
+}
+
+func scopedConnectionKey(baseKey string, scope RequestScope) string {
+	if scope == (RequestScope{}) {
+		return baseKey
+	}
+	h := sha256.New()
+	for _, field := range scope.fields {
+		h.Write(field[:])
+	}
+	h.Write(scope.routing.digest[:])
+	return baseKey + "|" + hex.EncodeToString(h.Sum(nil))
 }
 
 // stickyKey 生成会话粘性 key（@0x100527980）。

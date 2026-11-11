@@ -25,6 +25,67 @@ HTTP 直转与回退保留原类型，宿主原生 WS 仍显示 `WS`，历史记
 此功能需要更新宿主后端、前端并应用数据库迁移，单独更新插件包不会改变页面。
 字段语义、部署和验证方法见 [gWS 用量记录说明](docs/usage-gws.md)。
 
+## v0.3.5：多子代理连接隔离与超时边界
+
+修复同账号的多子代理交错请求复用其他会话握手身份的问题：
+
+- 同时识别 `session_id` / `conversation_id` 与连字符形式；两种 HTTP 头独立参与连接身份，不互相覆盖。
+- 连接作用域包含 `prompt_cache_key`、模型、服务档位以及 header/body 中的稳定 child thread ID；共享父 session 时仍可区分子代理。`Thread-Id`、`X-Codex-Window-Id` 参与分桶，握手路由提示变化也会隔离。
+- 只提取稳定 ID，不整体散列 metadata；turn/request ID、时间戳、JSON 键顺序和输入历史变化不影响同一作用域复用。不改写请求正文或新增上游身份头。
+- `previous_response_id` 精确命中原连接时，允许继承续轮省略的 scope 字段；显式冲突仍隔离，普通空闲复用保持完整 scope 匹配。没有任何能区分子代理的稳定身份时，插件无法推断分支。
+
+`idle_websocket_timeout_seconds=90` 只从连接**完成请求并归还池中**开始计时，清理会跳过正在使用的 WS；请求总时长超过 90 秒不会因此断开。首事件前由 `first_event_timeout_seconds` 控制（默认 30 秒），之后每次完整 WS 消息读取由 `event_read_timeout_seconds` 控制（默认 900 秒，0 为不限）；两者均受宿主请求取消影响。**保存并应用配置仍会关闭全部旧 WS，包括活跃请求**，应避开正在执行的长任务。
+
+已覆盖真实 WS 多子代理并发/交错续轮，以及虚拟时钟下的 30 分钟活跃事件流；这些测试确认连接隔离与超时行为，不保证上游 prompt cache 命中比例。
+
+详细修复与部署说明见 [v0.3.5 修复记录](docs/修复记录-v0.3.5-多子代理会话隔离.md)。
+
+## v0.3.4：修复 WS 流必然在 `response.created` 处失败（真实根因）
+
+线上报错 `插件传输失败 [PLUGIN_WS_STREAM]: 上游 WebSocket 事件不是有效 JSON`
+的根因是**逆向还原错误**，不是上游行为：
+
+- 原版 `parseEvent` 的解码目标（类型元数据 @0x100b87500 确证）是
+  `struct{ Type string "json:\"type\""; Response struct{ ID string "json:\"id\"" } "json:\"response\"" }`，
+  即 response ID 取自嵌套的 `response.id`；
+- 还原版误写成顶层 `Response string`。真实事件的 `response` 是对象，
+  `json.Unmarshal` 报类型不匹配，被当成"不是有效 JSON"，**每条 WS 流都在
+  `response.created` 处失败**：
+  - 有前置消息时 Start 帧已发出 → `PLUGIN_WS_STREAM` 中途断流（线上所见）；
+  - `response.created` 是首条消息时 → 首事件前失败、静默回退 HTTP，加速形同虚设；
+  - 粘性 response ID 从未取到，续聊无法路由回原连接。
+- 原版传给 `encoding/json/v2.Unmarshal` 的唯一选项是 `&jsonopts.DefaultOptionsV1`，
+  即源码就是被内联的普通 `json.Unmarshal`，没有特殊解码行为。
+
+v0.3.2/v0.3.3 针对拼接、无 type 文档、BOM 的改动是基于错误归因的防御性
+加固，保留但并非根因。本版改动：
+
+| 项 | 说明 |
+|---|---|
+| `parseEvent` | 按原版结构解码 `response.id`；`response` 形态异常时只取 `type`、不断流 |
+| 错误文案 | 附带底层解码错误 + 前 100 字节预览（ASCII 转义） |
+| `publicError` | 截断后强制合法 UTF-8，避免错误帧因 proto3 UTF-8 校验被静默丢弃 |
+| 测试 | 新增 `forward_test.go`：本地假上游按真实事件形态驱动完整 `Forward` 链路，覆盖线上报错形态与 `previous_response_id` 粘性路由；单测夹具改为真实形态（此前全用 `"response":"resp_1"` 字符串，正是它掩盖了本 bug） |
+
+> 完整排查过程、六个踩坑记录与经验教训见
+> [docs/修复记录-v0.3.4-parseEvent类型还原错误.md](docs/修复记录-v0.3.4-parseEvent类型还原错误.md)。
+
+## v0.3.2：对齐 sub2api-bps 原生转发器的流健壮性
+
+线上实测中,WS 请求会以 `upstream_stream_read_error`（"Upstream response
+stream was interrupted"）中途断流。当时归因于 v0.2.2 逆向版对几类上游行为
+过于严格（v0.3.4 查明真实根因是 `parseEvent` 还原错误，见上）；以下按参考
+实现（`sub2api-bps` 宿主内建 WS 转发器,生产验证）做的防御性对齐仍保留：
+
+| 上游行为 | 原版（v0.2.2 逆向） | v0.3.2 |
+|---|---|---|
+| 多条事件拼接进一条 WS 消息 | 严格 `json.Unmarshal` 报错 → 断流 | 拆分逐条转发（移植 `openai_sse_json_documents.go`） |
+| 不带 `type` 的辅助消息 | 报"缺少 type" → 断流 | 跳过、不下发 |
+| 裸 `{"type":"error"}` 事件 | 转发后继续等终态 → 挂 300s 断流 | 转发后立即终止,宿主中继转成 `response.failed` |
+| 单条事件 > gRPC 默认 4 MiB | `stream.Send` 失败 → 断流 | SSE 帧按 1 MiB 分块,宿主按字节流拼接 |
+| 终态事件后仍有尾随文档 | 不可见（终态即停） | 流正常收尾,但连接标记损坏不回池 |
+| 事件间静默 5 分钟 | `event_read_timeout` 默认 300 掐断 | 默认提到 900（对齐参考实现 15 分钟读超时） |
+
 ## 逆向结论速览
 
 插件把 OpenAI OAuth 账号的流式 `POST /v1/responses` 请求转换为上游

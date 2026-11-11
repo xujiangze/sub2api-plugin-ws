@@ -82,13 +82,16 @@ type rawConfig struct {
 
 // Default 返回默认配置。
 // 二进制中无独立函数体（被完全内联进 Parse），默认值来自 rodata 模板 @0x100af2a38。
+// v0.3.2 偏离原版：event_read_timeout_seconds 由 300 提到 900——参考实现
+// （sub2api-bps 原生 WS 转发器）的读超时默认为 15 分钟；长思考/长工具执行
+// 的静默期超过 5 分钟会被原版直接掐断，客户端表现为 upstream_stream_read_error。
 func Default() Config {
 	return Config{
 		WebSocketEnabled:                 true,
 		HTTPFallbackBeforeFirstEvent:     true,
 		DialTimeoutSeconds:               10,
 		FirstEventTimeoutSeconds:         30,
-		EventReadTimeoutSeconds:          300,
+		EventReadTimeoutSeconds:          900,
 		IdleWebSocketTimeoutSeconds:      90,
 		MaxIdleWebSocketsPerAccount:      2,
 		MaxWebSocketMessageBytes:         16 << 20,  // 16 MiB（e2e 对照原版二进制确认；此前与分析文档一起抄反）

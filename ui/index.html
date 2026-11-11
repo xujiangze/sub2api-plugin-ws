@@ -33,11 +33,12 @@
         <div class="grid">
           <label>握手超时（秒）<input name="dial_timeout_seconds" type="number" min="1" max="3600"></label>
           <label>首事件超时（秒）<input name="first_event_timeout_seconds" type="number" min="1" max="3600"></label>
-          <label>事件间超时（秒）<input name="event_read_timeout_seconds" type="number" min="0" max="3600"></label>
-          <label>WS 空闲超时（秒）<input name="idle_websocket_timeout_seconds" type="number" min="0" max="3600"></label>
-          <label>每账号空闲 WS<input name="max_idle_websockets_per_account" type="number" min="0" max="128"></label>
+          <label>每次读取超时（秒）<input name="event_read_timeout_seconds" type="number" min="0" max="3600"></label>
+          <label>归还后 WS 空闲超时（秒）<input name="idle_websocket_timeout_seconds" type="number" min="0" max="3600"></label>
+          <label>每身份桶空闲 WS<input name="max_idle_websockets_per_account" type="number" min="0" max="128"></label>
           <label>最大 WS 消息（字节）<input name="max_websocket_message_bytes" type="number" min="1048576"></label>
         </div>
+        <p class="hint">空闲超时从请求完成、连接归还后计时，不会按 90 秒请求总时长断开。首事件之后每次完整 WS 消息读取受读取超时限制；0 表示不限。保存并应用配置会关闭现有 WS，请避开正在执行的长任务。</p>
       </section>
       <div class="actions">
         <button id="save" type="button">保存配置</button>

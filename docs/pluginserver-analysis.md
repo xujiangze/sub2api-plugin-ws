@@ -492,9 +492,16 @@ func websocketURL(rawurl string) (string, error) {
 
 ### parseEvent（0x10052bc30）
 ```go
-// 反序列化目标为 0x20 字节结构体（两个 string 字段），json/v2
+// 反序列化目标为 0x20 字节结构体（类型描述符 @0x100b87500）：
+//   +0x00 Type string                         json:"type"
+//   +0x10 Response struct{ ID string json:"id" } json:"response"
+// 调用 encoding/json/v2.Unmarshal(data, &ev, &jsonopts.DefaultOptionsV1)
+// ——即源码中被内联的 v1 json.Unmarshal。
 func parseEvent(data []byte) (typ string, id string, err error) {
-    var ev struct{ Type string `json:"type"`; ID string `json:"…"` }  // 第二字段 tag 未还原 [推测: response_id]
+    var ev struct {
+        Type     string `json:"type"`
+        Response struct{ ID string `json:"id"` } `json:"response"`
+    }
     if err := json.Unmarshal(data, &ev); err != nil {
         return "", "", errors.New("上游 WebSocket 事件不是有效 JSON")   // 0x1005a3fc2
     }
@@ -502,9 +509,11 @@ func parseEvent(data []byte) (typ string, id string, err error) {
     if ev.Type == "" {
         return "", "", errors.New("上游 WebSocket 事件缺少 type")      // 0x10059ee36
     }
-    return ev.Type, strings.TrimSpace(ev.ID), nil
+    return ev.Type, strings.TrimSpace(ev.Response.ID), nil   // ldp [x2,#0x10] = ev.Response.ID
 }
 ```
+> v0.3.4 更正：此前把第二字段记为顶层 `string`，还原代码因此在真实事件
+> （`response` 为对象）上必然解码失败。经 Mach-O 类型元数据解析确证为嵌套结构体。
 
 ### sendSSEEvent（0x10052bdd0）
 ```go
@@ -681,7 +690,7 @@ func publicError(err error) string {
 
 ## 14. 待确认项（交给 wsbridge / pluginconfig 分析）
 
-1. parseEvent 第二字段的 JSON tag（response_id / session_id / event_id）—— 需解析类型描述符 0x100b87500 或 wsbridge.Release 用法。
+1. ~~parseEvent 第二字段的 JSON tag~~ —— 已解决（v0.3.4）：类型描述符 0x100b87500 为 `Response struct{ID string "json:\"id\""} "json:\"response\""`，即 response.id，见 §parseEvent。
 2. `lease.Release(x1, x2)` 的第二参数语义（粘滞 ID 注册 vs 统计）。
 3. wsbridge.Pool.Acquire 的完整参数（host、prevID 如何参与 connectionKey/stickyKey）。
 4. transport.Pool.Acquire 多返回值中 x1 的用途（释放句柄？）。

@@ -35,7 +35,7 @@ import (
 // 插件静态元数据（GetInfo，rodata 常量）。
 const (
 	pluginID      = "local.sub2api.openai-ws-sse-accelerator"
-	pluginVersion = "0.3.1"
+	pluginVersion = "0.3.5"
 	capability    = "openai.oauth.outbound_transport.v1"
 )
 
@@ -246,6 +246,53 @@ func prepareWebSocketPayload(body []byte) (payload []byte, previousResponseID st
 	return payload, strings.TrimSpace(prev), err
 }
 
+// wsLease 是 forwardWebSocket 对连接租用的最小依赖，便于单测注入假实现。
+// *wsbridge.Lease 天然满足该接口。
+type wsLease interface {
+	Write(ctx context.Context, data []byte) error
+	Read(ctx context.Context) ([]byte, error)
+	Release(sticky string)
+	MarkBroken()
+}
+
+// nextEvent 取下一条上游事件文档：优先消费 pending 队列（同一条 WS 消息
+// 拆出的多个 JSON 文档），否则读一条新消息并按需拆分拼接形态。
+func nextEvent(lease wsLease, pending *[][]byte, ctx context.Context) ([]byte, error) {
+	if len(*pending) > 0 {
+		doc := (*pending)[0]
+		*pending = (*pending)[1:]
+		return doc, nil
+	}
+	data, err := lease.Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if docs, repaired := splitConcatenatedJSONDocuments(data); repaired {
+		*pending = docs[1:]
+		return docs[0], nil
+	}
+	return data, nil
+}
+
+// readFirstEvent 在 first_event_timeout 窗口内取首个带 type 的事件文档。
+// 无 type 的辅助消息直接跳过（对齐宿主原生转发器的 continue 语义）；
+// 真非法 JSON 仍报错，维持首事件前的 HTTP 回退窗口。
+func readFirstEvent(lease wsLease, ctx context.Context, pending *[][]byte) (doc []byte, typ, respID string, err error) {
+	for {
+		doc, err = nextEvent(lease, pending, ctx)
+		if err != nil {
+			return nil, "", "", err
+		}
+		typ, respID, err = parseEvent(doc)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if typ != "" {
+			return doc, typ, respID, nil
+		}
+	}
+}
+
 // forwardWebSocket（@0x100529770）—— 主力路径。
 // 返回 started 表示响应 Start 帧是否已发给宿主（决定能否回退 HTTP）。
 func (s *Server) forwardWebSocket(
@@ -275,7 +322,8 @@ func (s *Server) forwardWebSocket(
 
 	ctx := stream.Context()
 	lease, handshake, err := s.wsp.Acquire(ctx, wsURL, header,
-		start.GetAccountId(), start.GetAccountConcurrency(), start.GetProxyUrl(), prevID)
+		start.GetAccountId(), start.GetAccountConcurrency(), start.GetProxyUrl(), prevID,
+		webSocketRequestScope(header, payload))
 	if err != nil {
 		return false, err
 	}
@@ -296,14 +344,11 @@ func (s *Server) forwardWebSocket(
 		return false, err
 	}
 
-	// ---- 首读（first_event_timeout_seconds 约束）----
+	// ---- 首读（first_event_timeout_seconds 约束整个首事件窗口）----
 	rctx, cancelR := context.WithTimeout(ctx, time.Duration(cfg.FirstEventTimeoutSeconds)*time.Second)
-	data, err := lease.Read(rctx)
+	var pending [][]byte
+	doc, typ, respID, err := readFirstEvent(lease, rctx, &pending)
 	cancelR()
-	if err != nil {
-		return false, err
-	}
-	typ, respID, err := parseEvent(data)
 	if err != nil {
 		return false, err
 	}
@@ -317,8 +362,8 @@ func (s *Server) forwardWebSocket(
 	respHeader.Set("Content-Type", "text/event-stream")
 	respHeader.Set("Cache-Control", "no-cache")
 	respHeader.Set("X-Accel-Buffering", "no")
-	respHeader.Set("X-Sub2api-Plugin-Preflight-Sse", "1")              // 告知宿主：本响应体是插件合成的 SSE
-	respHeader.Set("X-Sub2api-Upstream-Transport", "websocket-v2")     // 观测标记：实际走了 WS v2
+	respHeader.Set("X-Sub2api-Plugin-Preflight-Sse", "1")          // 告知宿主：本响应体是插件合成的 SSE
+	respHeader.Set("X-Sub2api-Upstream-Transport", "websocket-v2") // 观测标记：实际走了 WS v2
 	if err := stream.Send(&pluginv1.ForwardResponse{
 		Frame: &pluginv1.ForwardResponse_Start{Start: &pluginv1.ForwardResponseStart{
 			StatusCode: 200, Status: "200 OK",
@@ -333,33 +378,70 @@ func (s *Server) forwardWebSocket(
 	// ---- 事件循环 ----
 	streamStart := time.Now()
 	var total int64
-	lastID := respID
+	terminal, lastID, err := pumpWSEvents(stream, lease, cfg, doc, typ, respID, &pending, &total)
+	if terminal == "" {
+		return true, err
+	}
+	// 终态必须是消息内最后一个文档；仍有尾随文档的连接不可复用
+	//（对齐宿主原生转发器对终态后尾随内容的处理）。
+	if terminalReusable(terminal) && len(pending) == 0 {
+		lease.Release(strings.TrimSpace(lastID))
+	} else {
+		lease.MarkBroken()
+	}
+	completedOK = true
+	return true, sendEnd(stream, total, streamStart)
+}
+
+// pumpWSEvents 事件循环：把上游事件文档逐条转成 SSE 帧写出，直到终态、
+// 裸 error 事件或读取失败。返回 (terminal, lastID, err)：terminal 非空表示
+// 正常终态（连接去留由调用方按 terminalReusable 与尾随文档决定）；terminal
+// 为空表示错误路径，连接一律按损坏处理。
+func pumpWSEvents(
+	stream pluginv1.TransportPlugin_ForwardServer,
+	lease wsLease,
+	cfg pluginconfig.Config,
+	doc []byte,
+	typ, respID string,
+	pending *[][]byte,
+	total *int64,
+) (terminal string, lastID string, err error) {
+	lastID = respID
 	for {
-		if err := sendSSEEvent(stream, data, &total); err != nil {
-			return true, err
+		if err := sendSSEEvent(stream, doc, total); err != nil {
+			return "", lastID, err
 		}
 		if isTerminal(typ) {
-			completedOK = true
-			if terminalReusable(typ) {
-				lease.Release(strings.TrimSpace(lastID))
+			return typ, lastID, nil
+		}
+		if typ == "error" {
+			// 上游裸 error 事件不会跟终态事件。数据帧已原样转发（宿主中继
+			// 会把它转成 response.failed 下发客户端），这里立即终止，而不是
+			// 等读超时后以断流收场。
+			return "", lastID, errors.New("上游 WebSocket error 事件")
+		}
+		// 读到下一条带 type 的事件为止；无 type 的辅助消息直接跳过、
+		// 不下发（对齐宿主原生转发器的 continue 语义）。
+		for {
+			var rctx context.Context
+			var cancelR context.CancelFunc
+			if cfg.EventReadTimeoutSeconds > 0 {
+				rctx, cancelR = context.WithTimeout(stream.Context(), time.Duration(cfg.EventReadTimeoutSeconds)*time.Second)
 			} else {
-				lease.MarkBroken()
+				rctx, cancelR = stream.Context(), func() {}
 			}
-			return true, sendEnd(stream, total, streamStart)
-		}
-		if cfg.EventReadTimeoutSeconds > 0 {
-			rctx, cancelR = context.WithTimeout(ctx, time.Duration(cfg.EventReadTimeoutSeconds)*time.Second)
-		} else {
-			rctx, cancelR = ctx, func() {}
-		}
-		data, err = lease.Read(rctx)
-		cancelR()
-		if err != nil {
-			return true, err
-		}
-		typ, respID, err = parseEvent(data)
-		if err != nil {
-			return true, err
+			doc, err = nextEvent(lease, pending, rctx)
+			cancelR()
+			if err != nil {
+				return "", lastID, err
+			}
+			typ, respID, err = parseEvent(doc)
+			if err != nil {
+				return "", lastID, err
+			}
+			if typ != "" {
+				break
+			}
 		}
 		if id := strings.TrimSpace(respID); id != "" {
 			lastID = id
@@ -510,22 +592,60 @@ func websocketURL(rawurl string) (string, error) {
 }
 
 // parseEvent（@0x10052bc30）：WS 消息 → (事件类型, response ID)。
-// 第二字段 tag 经类型元数据确证为 json:"response"（顶层 response 字符串，
-// 即 response ID，用于连接粘性注册）。
+// 解码目标经类型元数据（@0x100b87500）确证为
+//
+//	struct {
+//		Type     string `json:"type"`
+//		Response struct {
+//			ID string `json:"id"`
+//		} `json:"response"`
+//	}
+//
+// 即 response ID 取自嵌套的 response.id（用于连接粘性注册）。v0.3.3 及以前
+// 误还原为顶层 response 字符串：真实事件的 response 是对象，解码报类型
+// 不匹配，每条 WS 流都在 response.created 处失败。
+//
+// v0.3.2 偏离原版：缺少 type 不再报错。上游存在不带 type 的辅助消息，
+// 宿主原生转发器对其直接 continue；原版把它当致命错误会在响应中途断流。
+// 调用方拿到空 typ 时跳过该事件。
+//
+// v0.3.3：容忍首部 BOM 与前后空白；解析失败时把解码错误与原始字节预览
+// 带进错误文案。
+//
+// v0.3.4 偏离原版：response / response.id 形态异常时只取 type、不报错。
+// 事件本体原样转发，插件只用 type 判终态、用 response.id 做粘性，
+// 字段形态不符不值得中断整条流。
 func parseEvent(data []byte) (typ string, responseID string, err error) {
+	trimmed := trimJSONPrefix(data)
 	var ev struct {
 		Type     string `json:"type"`
-		Response string `json:"response"`
+		Response struct {
+			ID string `json:"id"`
+		} `json:"response"`
 	}
-	if err := json.Unmarshal(data, &ev); err != nil {
-		return "", "", errors.New("上游 WebSocket 事件不是有效 JSON")
+	if json.Unmarshal(trimmed, &ev) == nil {
+		return strings.TrimSpace(ev.Type), strings.TrimSpace(ev.Response.ID), nil
 	}
-	typ = strings.TrimSpace(ev.Type)
-	if typ == "" {
-		return "", "", errors.New("上游 WebSocket 事件缺少 type")
+	var typeOnly struct {
+		Type string `json:"type"`
 	}
-	return typ, strings.TrimSpace(ev.Response), nil
+	if err := json.Unmarshal(trimmed, &typeOnly); err != nil {
+		preview := trimmed
+		if len(preview) > 100 {
+			preview = preview[:100]
+		}
+		return "", "", fmt.Errorf("上游 WebSocket 事件解析失败（%v），前 %d 字节: %+q", err, len(preview), preview)
+	}
+	return strings.TrimSpace(typeOnly.Type), "", nil
 }
+
+// grpcSendChunkBytes 限制单条 gRPC ForwardResponse 消息的字节数。
+// 宿主与插件两侧都经 hcplugin.DefaultGRPCServer 创建 gRPC 端点，未调大
+// 默认 4 MiB 消息上限；而单条上游事件允许到 max_websocket_message_bytes
+// （默认 16 MiB）。超限的 stream.Send 会中途失败并断流，因此 SSE 帧按
+// 1 MiB 分多次 BodyChunk 发送——宿主侧把 BodyChunk 当字节流拼接，
+// SSE 帧跨块对其解析透明。
+const grpcSendChunkBytes = 1 << 20
 
 // sendSSEEvent（@0x10052bdd0）：把上游事件原样包成 `data: <json>\n\n` 帧。
 // 注意没有 event: 行——事件名靠 JSON 的 type 字段传达。
@@ -534,12 +654,17 @@ func sendSSEEvent(stream pluginv1.TransportPlugin_ForwardServer, data []byte, to
 	buf = append(buf, "data: "...)
 	buf = append(buf, data...)
 	buf = append(buf, '\n', '\n')
-	if err := stream.Send(&pluginv1.ForwardResponse{
-		Frame: &pluginv1.ForwardResponse_BodyChunk{BodyChunk: buf},
-	}); err != nil {
-		return err
+	frameLen := len(buf)
+	for len(buf) > 0 {
+		n := min(len(buf), grpcSendChunkBytes)
+		if err := stream.Send(&pluginv1.ForwardResponse{
+			Frame: &pluginv1.ForwardResponse_BodyChunk{BodyChunk: buf[:n]},
+		}); err != nil {
+			return err
+		}
+		buf = buf[n:]
 	}
-	*total += int64(len(buf))
+	*total += int64(frameLen)
 	return nil
 }
 
@@ -654,6 +779,8 @@ func isHopByHopHeader(name string) bool {
 }
 
 // publicError（@0x10052cf70）：错误文案清洗后截断到 512 字节。
+// v0.3.4：结果强制为合法 UTF-8（截断可能切开多字节字符）——proto3 string
+// 字段拒绝非法 UTF-8，错误帧会 Marshal 失败并被 sendForwardError 静默丢弃。
 func publicError(err error) string {
 	if err == nil {
 		return ""
@@ -662,5 +789,5 @@ func publicError(err error) string {
 	if len(s) > 512 {
 		s = s[:512]
 	}
-	return s
+	return strings.ToValidUTF8(s, "")
 }
