@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -50,8 +51,8 @@ type Config struct {
 
 	// 以下为 v0.3.0 本分支扩展（ADR-0001），不属于原版二进制布局：
 	// 账号级 WS 开关在插件层实现，见 eligibleForWebSocket 的调用方。
-	WebSocketScope    string  `json:"websocket_scope"`    // "all" | "allowlist"
-	WebSocketAccounts []int64 `json:"websocket_accounts"` // allowlist 模式下允许 WS 的宿主账号 ID
+	WebSocketScope    string  `json:"websocket_scope"`    // "all" | "allowlist" | "denylist"
+	WebSocketAccounts []int64 `json:"websocket_accounts"` // allowlist 模式下允许、denylist 模式下排除 WS 的宿主账号 ID
 }
 
 // rawConfig 全部为指针字段：nil 表示用户未设置，用于区分"未出现"与"零值"。
@@ -85,15 +86,18 @@ type rawConfig struct {
 // v0.3.2 偏离原版：event_read_timeout_seconds 由 300 提到 900——参考实现
 // （sub2api-bps 原生 WS 转发器）的读超时默认为 15 分钟；长思考/长工具执行
 // 的静默期超过 5 分钟会被原版直接掐断，客户端表现为 upstream_stream_read_error。
+// v0.3.8 偏离原版：dial_timeout_seconds 10→30、idle_websocket_timeout_seconds
+// 90→900、max_idle_websockets_per_account 2→4，取多任务交错续聊场景的建议值
+// （docs/WS连接池配置笔记.md）。ui/index.html 表单默认值须与此一致。
 func Default() Config {
 	return Config{
 		WebSocketEnabled:                 true,
 		HTTPFallbackBeforeFirstEvent:     true,
-		DialTimeoutSeconds:               10,
+		DialTimeoutSeconds:               30,
 		FirstEventTimeoutSeconds:         30,
 		EventReadTimeoutSeconds:          900,
-		IdleWebSocketTimeoutSeconds:      90,
-		MaxIdleWebSocketsPerAccount:      2,
+		IdleWebSocketTimeoutSeconds:      900,
+		MaxIdleWebSocketsPerAccount:      4,
 		MaxWebSocketMessageBytes:         16 << 20,  // 16 MiB（e2e 对照原版二进制确认；此前与分析文档一起抄反）
 		MaxRequestBodyBytes:              256 << 20, // 256 MiB
 		MaxCachedTransports:              5000,
@@ -260,9 +264,9 @@ func (c Config) Validate() error {
 		return errors.New("proxy_mode 只能是 account、disabled 或 fixed")
 	}
 	switch c.WebSocketScope {
-	case "all", "allowlist":
+	case "all", "allowlist", "denylist":
 	default:
-		return errors.New("websocket_scope 只能是 all 或 allowlist")
+		return errors.New("websocket_scope 只能是 all、allowlist 或 denylist")
 	}
 	if c.WebSocketScope == "all" && len(c.WebSocketAccounts) > 0 {
 		return errors.New("websocket_scope=all 时不允许设置 websocket_accounts")
@@ -300,19 +304,18 @@ func (c Config) Validate() error {
 }
 
 // WSAccountAllowed 判断账号是否允许使用 WS 传输（v0.3.0 扩展）。
-// scope=all 时全部允许；allowlist 时仅名单内账号允许（空名单 = 无人）。
+// scope=all 时全部允许；allowlist 时仅名单内账号允许（空名单 = 无人）；
+// denylist（v0.3.8）时名单内账号排除、其余允许（空名单 = 全部）。
 // "全部/名单"都只在 OpenAI OAuth 账号范围内有意义——非该类型的请求
 // 在 Forward 入口即被拒绝（PLUGIN_SCOPE_MISMATCH），不会走到这里。
 func (c Config) WSAccountAllowed(accountID int64) bool {
-	if c.WebSocketScope != "allowlist" {
-		return true
+	switch c.WebSocketScope {
+	case "allowlist":
+		return slices.Contains(c.WebSocketAccounts, accountID)
+	case "denylist":
+		return !slices.Contains(c.WebSocketAccounts, accountID)
 	}
-	for _, id := range c.WebSocketAccounts {
-		if id == accountID {
-			return true
-		}
-	}
-	return false
+	return true
 }
 
 // ResolveProxy 按代理模式解析出站代理。

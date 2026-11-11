@@ -35,7 +35,7 @@ import (
 // 插件静态元数据（GetInfo，rodata 常量）。
 const (
 	pluginID      = "local.sub2api.openai-ws-sse-accelerator"
-	pluginVersion = "0.3.7"
+	pluginVersion = "0.3.8"
 	capability    = "openai.oauth.outbound_transport.v1"
 )
 
@@ -184,8 +184,8 @@ func sendForwardError(stream pluginv1.TransportPlugin_ForwardServer, code, msg s
 
 // eligibleForWebSocket（@0x1005291b0）：POST + /responses（排除 compact）
 // + body JSON "stream":true + 配置开关。v0.3.0 扩展：allowlist 模式下
-// 仅名单内账号走 WS，名单外的 OpenAI OAuth 账号由 forwardHTTP 直转
-// （ADR-0001）。
+// 仅名单内账号走 WS，denylist 模式（v0.3.8）下名单内账号不走 WS；不走 WS
+// 的 OpenAI OAuth 账号由 forwardHTTP 直转（ADR-0001）。
 func eligibleForWebSocket(start *pluginv1.ForwardRequestStart, body []byte, cfg pluginconfig.Config) bool {
 	if !cfg.WebSocketEnabled {
 		return false

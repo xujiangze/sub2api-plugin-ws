@@ -9,10 +9,11 @@
 在还原基础上新增账号级 WS 开关（设计见 `docs/adr/0001-*.md`，术语见
 `CONTEXT.md`），**完全在插件内实现，不改宿主**：
 
-- `websocket_scope`: `"all"`（默认，全部 OpenAI OAuth 账号可用 WS，行为同 0.2.2）或
-  `"allowlist"`（仅名单内的 OpenAI OAuth 账号）
-- `websocket_accounts`: 账号 ID 数组；`allowlist` 模式下空名单 = 无人走 WS
-  （fail-closed）；名单外账号的请求经插件直转（普通 HTTPS）
+- `websocket_scope`: `"all"`（默认，全部 OpenAI OAuth 账号可用 WS，行为同 0.2.2）、
+  `"allowlist"`（仅名单内的 OpenAI OAuth 账号）或 `"denylist"`（v0.3.8，名单内账号除外的
+  全部 OpenAI OAuth 账号）
+- `websocket_accounts`: 账号 ID 数组，含义随模式而定；`allowlist` 模式下空名单 = 无人走 WS
+  （fail-closed），`denylist` 模式下空名单 = 全部走 WS；不走 WS 的账号的请求经插件直转（普通 HTTPS）
 
 插件能力本身限定 `openai` 平台、`oauth` 账号类型（`openai.oauth.outbound_transport.v1`），
 上述“全部”“名单”均只指 OpenAI OAuth 账号；其他平台或认证类型（如 API Key）的流量
@@ -28,6 +29,31 @@
 HTTP 直转与回退保留原类型，宿主原生 WS 仍显示 `WS`，历史记录不变。
 此功能需要更新宿主后端、前端并应用数据库迁移，单独更新插件包不会改变页面。
 字段语义、部署和验证方法见 [gWS 用量记录说明](docs/usage-gws.md)。
+
+## v0.3.8：默认值调整、配置页显示默认值、排除名单模式
+
+**默认值**改为多任务交错续聊场景的建议值（依据见 [WS 连接池配置笔记](docs/WS连接池配置笔记.md)）：
+
+| 配置页名称 | 字段 | 旧默认值 | 新默认值 |
+|---|---|---:|---:|
+| 握手超时（秒） | `dial_timeout_seconds` | 10 | **30** |
+| 归还后 WS 空闲超时（秒） | `idle_websocket_timeout_seconds` | 90 | **900** |
+| 每身份桶空闲 WS | `max_idle_websockets_per_account` | 2 | **4** |
+
+其余默认值不变：首事件超时 30、每次读取超时 900、最大 WS 消息 16777216，默认启用上游
+WebSocket v2、勾选首事件前失败回退 HTTP、WS 适用范围为全部 OpenAI OAuth 账号。
+`dial_timeout_seconds` 同时约束 HTTP 直转的 TCP 拨号和 WS 请求消息的写入。
+
+- 默认值只作用于配置里没有的字段。宿主保存配置时会写入插件返回的完整配置，**保存过配置的安装
+  升级后保留原值**，需要在配置页手动改为新值再保存（v0.3.7 起保存不会中断进行中的请求，改这三项
+  也不会退役现有连接）。
+- **配置页显示默认值**：宿主对从未保存过配置的安装下发 `{}`，旧配置页的表单没有默认值，复选框
+  显示为未勾选、数值为空，与插件实际使用的默认值不符，原样保存还会因超时为 0 被拒。现在表单自带
+  与 `Default()` 一致的默认值，`TestUIFormDefaultsMatchDefault` 防止两边漂移。
+- 修复配置页的 `hidden` 被 `label { display: block }` 覆盖：名单行、固定代理行此前始终显示。
+- **排除名单模式**：`websocket_scope: "denylist"` 时 `websocket_accounts` 中的账号不走 WS、经插件直转，
+  其余 OpenAI OAuth 账号全部走 WS；空名单等同 `all`。配置页选“全部 OpenAI OAuth 账号，排除名单内账号”。
+  名单变化后，不再走 WS 的账号的连接按 v0.3.7 规则退役，其他账号的连接保留。
 
 ## v0.3.7：保存或测试配置不再中断进行中的 WS 响应
 

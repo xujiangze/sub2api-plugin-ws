@@ -183,6 +183,9 @@ func TestApplyKeepsConnectionsWhenDialSettingsUnchanged(t *testing.T) {
 		{"allowlist keeps account", func(c *pluginconfig.Config) {
 			c.WebSocketScope, c.WebSocketAccounts = "allowlist", []int64{8}
 		}},
+		{"denylist excludes another account", func(c *pluginconfig.Config) {
+			c.WebSocketScope, c.WebSocketAccounts = "denylist", []int64{9}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, rawURL := newEchoPool(t)
@@ -264,33 +267,44 @@ func TestApplyRetiresConnectionsWhenDialSettingsChange(t *testing.T) {
 	}
 }
 
-func TestApplyRetiresOnlyAccountsLeavingAllowlist(t *testing.T) {
-	p, rawURL := newEchoPool(t)
-	kept := acquireEchoFor(t, p, rawURL, 8)
-	dropped := acquireEchoFor(t, p, rawURL, 9)
-	active := acquireEchoFor(t, p, rawURL, 9)
-	kept.Release("")
-	dropped.Release("")
+// 名单变化只退役不再允许 WS 的账号（9）的连接，账号 8 的连接保留。
+func TestApplyRetiresOnlyAccountsLosingWebSocket(t *testing.T) {
+	for _, tc := range []struct {
+		scope    string
+		accounts []int64
+	}{
+		{"allowlist", []int64{8}},
+		{"denylist", []int64{9}},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			p, rawURL := newEchoPool(t)
+			kept := acquireEchoFor(t, p, rawURL, 8)
+			dropped := acquireEchoFor(t, p, rawURL, 9)
+			active := acquireEchoFor(t, p, rawURL, 9)
+			kept.Release("")
+			dropped.Release("")
 
-	cfg := p.config()
-	cfg.WebSocketScope, cfg.WebSocketAccounts = "allowlist", []int64{8}
-	p.Apply(cfg)
+			cfg := p.config()
+			cfg.WebSocketScope, cfg.WebSocketAccounts = tc.scope, tc.accounts
+			p.Apply(cfg)
 
-	p.mu.Lock()
-	keptRemoved, droppedRemoved, activeRemoved := kept.c.removed, dropped.c.removed, active.c.removed
-	p.mu.Unlock()
-	if keptRemoved || !droppedRemoved || !activeRemoved {
-		t.Fatalf("retired wrong accounts: kept=%v dropped=%v active=%v", keptRemoved, droppedRemoved, activeRemoved)
-	}
-	requireClosed(t, dropped.c)
-	requireEcho(t, active)
-	active.Release("")
-	requireClosed(t, active.c)
+			p.mu.Lock()
+			keptRemoved, droppedRemoved, activeRemoved := kept.c.removed, dropped.c.removed, active.c.removed
+			p.mu.Unlock()
+			if keptRemoved || !droppedRemoved || !activeRemoved {
+				t.Fatalf("retired wrong accounts: kept=%v dropped=%v active=%v", keptRemoved, droppedRemoved, activeRemoved)
+			}
+			requireClosed(t, dropped.c)
+			requireEcho(t, active)
+			active.Release("")
+			requireClosed(t, active.c)
 
-	reused := acquireEchoFor(t, p, rawURL, 8)
-	defer reused.MarkBroken()
-	if reused.c != kept.c {
-		t.Fatal("allowlisted account lost its idle connection")
+			reused := acquireEchoFor(t, p, rawURL, 8)
+			defer reused.MarkBroken()
+			if reused.c != kept.c {
+				t.Fatal("account still allowed WS lost its idle connection")
+			}
+		})
 	}
 }
 

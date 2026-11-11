@@ -49,6 +49,11 @@ func TestEligibleForWebSocketAccountGating(t *testing.T) {
 	allowCfg.WebSocketAccounts = []int64{42}
 	emptyAllow := pluginconfig.Default()
 	emptyAllow.WebSocketScope = "allowlist"
+	denyCfg := pluginconfig.Default()
+	denyCfg.WebSocketScope = "denylist"
+	denyCfg.WebSocketAccounts = []int64{42}
+	emptyDeny := pluginconfig.Default()
+	emptyDeny.WebSocketScope = "denylist"
 
 	cases := []struct {
 		name string
@@ -60,7 +65,11 @@ func TestEligibleForWebSocketAccountGating(t *testing.T) {
 		{"allowlist 命中", allowCfg, 42, true},
 		{"allowlist 未命中", allowCfg, 7, false},
 		{"allowlist 空名单", emptyAllow, 42, false},
+		{"denylist 命中", denyCfg, 42, false},
+		{"denylist 未命中", denyCfg, 7, true},
+		{"denylist 空名单", emptyDeny, 42, true},
 		{"总开关关闭仍优先", disabledWithScope(allowCfg), 42, false},
+		{"总开关关闭对 denylist 同样优先", disabledWithScope(denyCfg), 7, false},
 	}
 	for _, c := range cases {
 		if got := eligibleForWebSocket(wsStart(c.acct), streamBody, c.cfg); got != c.want {

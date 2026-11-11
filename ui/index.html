@@ -13,32 +13,33 @@
     <form id="config-form">
       <section>
         <h2>传输加速</h2>
-        <label class="check"><input name="websocket_enabled" type="checkbox"> 启用上游 WebSocket v2</label>
-        <label class="check"><input name="http_fallback_before_first_event" type="checkbox"> 首事件前失败时回退 HTTP</label>
+        <label class="check"><input name="websocket_enabled" type="checkbox" checked> 启用上游 WebSocket v2</label>
+        <label class="check"><input name="http_fallback_before_first_event" type="checkbox" checked> 首事件前失败时回退 HTTP</label>
         <label>WS 适用范围
           <select name="websocket_scope">
-            <option value="all">全部 OpenAI OAuth 账号</option>
+            <option value="all" selected>全部 OpenAI OAuth 账号</option>
             <option value="allowlist">仅名单内 OpenAI OAuth 账号</option>
+            <option value="denylist">全部 OpenAI OAuth 账号，排除名单内账号</option>
           </select>
         </label>
-        <label id="ws-accounts-row">WS 账号名单（OpenAI OAuth 宿主账号 ID）<input name="websocket_accounts" placeholder="如：1, 15, 42（后台账号列表的 ID，逗号或换行分隔；其他类型账号填入不生效）"></label>
+        <label id="ws-accounts-row" hidden><span id="ws-accounts-label">WS 账号名单（仅这些 OpenAI OAuth 宿主账号 ID 走 WS）</span><input name="websocket_accounts" placeholder="如：1, 15, 42（后台账号列表的 ID，逗号或换行分隔；其他类型账号填入不生效）"></label>
         <label>出站代理模式
           <select name="proxy_mode">
-            <option value="account">跟随账号代理</option>
+            <option value="account" selected>跟随账号代理</option>
             <option value="disabled">禁用代理</option>
             <option value="fixed">固定代理</option>
           </select>
         </label>
-        <label id="fixed-proxy-row">固定代理地址<input name="fixed_proxy_url" placeholder="socks5://user:pass@127.0.0.1:1080"></label>
+        <label id="fixed-proxy-row" hidden>固定代理地址<input name="fixed_proxy_url" placeholder="socks5://user:pass@127.0.0.1:1080"></label>
         <div class="grid">
-          <label>握手超时（秒）<input name="dial_timeout_seconds" type="number" min="1" max="3600"></label>
-          <label>首事件超时（秒）<input name="first_event_timeout_seconds" type="number" min="1" max="3600"></label>
-          <label>每次读取超时（秒）<input name="event_read_timeout_seconds" type="number" min="0" max="3600"></label>
-          <label>归还后 WS 空闲超时（秒）<input name="idle_websocket_timeout_seconds" type="number" min="0" max="3600"></label>
-          <label>每身份桶空闲 WS<input name="max_idle_websockets_per_account" type="number" min="0" max="128"></label>
-          <label>最大 WS 消息（字节）<input name="max_websocket_message_bytes" type="number" min="1048576"></label>
+          <label>握手超时（秒）<input name="dial_timeout_seconds" type="number" min="1" max="3600" value="30"></label>
+          <label>首事件超时（秒）<input name="first_event_timeout_seconds" type="number" min="1" max="3600" value="30"></label>
+          <label>每次读取超时（秒）<input name="event_read_timeout_seconds" type="number" min="0" max="3600" value="900"></label>
+          <label>归还后 WS 空闲超时（秒）<input name="idle_websocket_timeout_seconds" type="number" min="0" max="3600" value="900"></label>
+          <label>每身份桶空闲 WS<input name="max_idle_websockets_per_account" type="number" min="0" max="128" value="4"></label>
+          <label>最大 WS 消息（字节）<input name="max_websocket_message_bytes" type="number" min="1048576" value="16777216"></label>
         </div>
-        <p class="hint">空闲超时从请求完成、连接归还后计时，不会按 90 秒请求总时长断开。首事件之后每次完整 WS 消息读取受读取超时限制；0 表示不限。保存或测试配置不会中断进行中的请求；修改出站代理、最大 WS 消息、关闭 WS 或把账号移出名单时，相关 WS 在当前请求结束后关闭，下一次请求重新握手。</p>
+        <p class="hint">空闲超时从请求完成、连接归还后计时，不限制单次请求的总时长。首事件之后每次完整 WS 消息读取受读取超时限制；0 表示不限。保存或测试配置不会中断进行中的请求；修改出站代理、最大 WS 消息、关闭 WS，或名单变化使某些账号不再走 WS 时，相关 WS 在当前请求结束后关闭，下一次请求重新握手。</p>
       </section>
       <div class="actions">
         <button id="save" type="button">保存配置</button>

@@ -5,6 +5,11 @@
   const status = document.getElementById('status');
   const fixedRow = document.getElementById('fixed-proxy-row');
   const wsAccountsRow = document.getElementById('ws-accounts-row');
+  const wsAccountsLabel = document.getElementById('ws-accounts-label');
+  const accountListLabels = {
+    allowlist: 'WS 账号名单（仅这些 OpenAI OAuth 宿主账号 ID 走 WS）',
+    denylist: 'WS 排除名单（这些 OpenAI OAuth 宿主账号 ID 不走 WS，其余账号都走）'
+  };
   let current = {};
   const numeric = ['dial_timeout_seconds','first_event_timeout_seconds','event_read_timeout_seconds','idle_websocket_timeout_seconds','max_idle_websockets_per_account','max_websocket_message_bytes'];
   function setStatus(message, error) { status.textContent = message || ''; status.style.color = error ? '#dc2626' : ''; }
@@ -20,8 +25,13 @@
     for (const key of numeric) data[key] = Number(data[key]);
     data.websocket_accounts = parseAccountIDs(form.websocket_accounts.value);
     if (data.proxy_mode !== 'fixed') data.fixed_proxy_url = '';
-    if (data.websocket_scope !== 'allowlist') data.websocket_accounts = [];
+    if (data.websocket_scope === 'all') data.websocket_accounts = [];
     return data;
+  }
+  function syncScope() {
+    const label = accountListLabels[form.websocket_scope.value];
+    wsAccountsRow.hidden = !label;
+    if (label) wsAccountsLabel.textContent = label;
   }
   function writeForm(data) {
     current = data || {};
@@ -33,10 +43,10 @@
       else element.value = value == null ? '' : value;
     }
     fixedRow.hidden = form.proxy_mode.value !== 'fixed';
-    wsAccountsRow.hidden = form.websocket_scope.value !== 'allowlist';
+    syncScope();
   }
   form.proxy_mode.addEventListener('change', () => { fixedRow.hidden = form.proxy_mode.value !== 'fixed'; });
-  form.websocket_scope.addEventListener('change', () => { wsAccountsRow.hidden = form.websocket_scope.value !== 'allowlist'; });
+  form.websocket_scope.addEventListener('change', syncScope);
   // 宿主 iframe 的 sandbox 不含 allow-forms，submit 事件不会触发
   // （PluginsView.vue: sandbox="allow-scripts"），保存走 click 通道。
   function saveConfig() {
