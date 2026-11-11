@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net/http"
 	"sort"
 	"strconv"
@@ -92,25 +93,45 @@ func (p *Pool) config() pluginconfig.Config {
 	return p.cfg
 }
 
-// Apply 热替换配置并排水全部连接（@0x100525730）：
-// 先持锁标记 removed 并换新 map（让并发摘除幂等空转），再锁外逐个关闭。
+// Apply 热替换配置（原版 @0x100525730 无条件关闭全部连接，含在用连接）。
+//
+// v0.3.7 偏离原版：宿主保存与测试配置都会调用 ApplyConfig，不能借此切断
+// 进行中的响应。拨号设置变化或关闭 WS 时退役全部连接，否则只退役不再
+// 允许 WS 的账号的连接；保留的连接按新上限裁剪、按新空闲超时清理。
+// 退役的空闲连接在后台关闭，在用连接跑完当前响应、归还时关闭。
+// 不做网络 I/O，调用方可以持锁调用。
 func (p *Pool) Apply(cfg pluginconfig.Config) {
 	p.mu.Lock()
-	conns := make([]*conn, 0, len(p.all))
-	for c := range p.all {
-		conns = append(conns, c)
-	}
+	retireAll := !cfg.WebSocketEnabled || dialSettingsChanged(p.cfg, cfg)
 	p.cfg = cfg
-	p.idle = make(map[string][]*conn)
-	p.sticky = make(map[string]*conn)
-	p.all = make(map[*conn]struct{})
-	for _, c := range conns {
-		c.removed = true
+	var idle []*conn
+	for c := range p.all {
+		if !retireAll && cfg.WSAccountAllowed(c.acct) {
+			continue
+		}
+		p.removeLocked(c)
+		if !c.inUse {
+			idle = append(idle, c)
+		}
 	}
+	for key := range p.idle {
+		p.pruneKeyLocked(key)
+	}
+	p.cleanupExpiredLocked(time.Now())
 	p.mu.Unlock()
-	for _, c := range conns {
-		closeConn(c.ws)
+	for _, c := range idle {
+		go closeConn(c.ws)
 	}
+}
+
+// dialSettingsChanged 报告拨号、握手时固化进连接的设置是否变化；这些设置
+// 无法在已建立的连接上更新。拨号超时、TLS 握手超时只影响新拨号，不在此列。
+func dialSettingsChanged(old, cfg pluginconfig.Config) bool {
+	return old.ProxyMode != cfg.ProxyMode ||
+		old.FixedProxyURL != cfg.FixedProxyURL ||
+		old.TCPKeepAliveSeconds != cfg.TCPKeepAliveSeconds ||
+		old.MaxWebSocketMessageBytes != cfg.MaxWebSocketMessageBytes ||
+		!maps.Equal(old.ExtraHeaders, cfg.ExtraHeaders)
 }
 
 // Acquire 租用一条上游连接（@0x100525ab0）。
@@ -278,21 +299,21 @@ func (p *Pool) removeLocked(c *conn) {
 	}
 }
 
-// release 归还连接（@0x100526e40）。broken 时摘除并同步关闭；否则进入空闲池
-// 并（若有 sticky）登记粘性索引，随后立即裁剪该 key 的超额空闲。
+// release 归还连接（@0x100526e40）。已退役、broken 或不保留空闲连接时摘除并
+// 关闭；否则进入空闲池并（若有 sticky）登记粘性索引，随后立即裁剪该 key 的
+// 超额空闲。
+//
+// v0.3.7 偏离原版：关闭改在后台执行。调用方随后才向宿主发送 End 帧或回退
+// HTTP，关闭握手最长可等 10 秒，不能挡在它们前面。
 func (p *Pool) release(c *conn, sticky string, broken bool) {
 	if p == nil || c == nil {
 		return
 	}
 	p.mu.Lock()
-	if c.removed {
-		p.mu.Unlock()
-		return
-	}
-	if broken || p.cfg.MaxIdleWebSocketsPerAccount <= 0 {
+	if c.removed || broken || p.cfg.MaxIdleWebSocketsPerAccount <= 0 {
 		p.removeLocked(c)
 		p.mu.Unlock()
-		closeConn(c.ws)
+		go closeConn(c.ws)
 		return
 	}
 	c.inUse = false

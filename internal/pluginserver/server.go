@@ -35,7 +35,7 @@ import (
 // 插件静态元数据（GetInfo，rodata 常量）。
 const (
 	pluginID      = "local.sub2api.openai-ws-sse-accelerator"
-	pluginVersion = "0.3.6"
+	pluginVersion = "0.3.7"
 	capability    = "openai.oauth.outbound_transport.v1"
 )
 

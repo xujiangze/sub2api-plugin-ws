@@ -38,7 +38,7 @@
           <label>每身份桶空闲 WS<input name="max_idle_websockets_per_account" type="number" min="0" max="128"></label>
           <label>最大 WS 消息（字节）<input name="max_websocket_message_bytes" type="number" min="1048576"></label>
         </div>
-        <p class="hint">空闲超时从请求完成、连接归还后计时，不会按 90 秒请求总时长断开。首事件之后每次完整 WS 消息读取受读取超时限制；0 表示不限。保存并应用配置会关闭现有 WS，请避开正在执行的长任务。</p>
+        <p class="hint">空闲超时从请求完成、连接归还后计时，不会按 90 秒请求总时长断开。首事件之后每次完整 WS 消息读取受读取超时限制；0 表示不限。保存或测试配置不会中断进行中的请求；修改出站代理、最大 WS 消息、关闭 WS 或把账号移出名单时，相关 WS 在当前请求结束后关闭，下一次请求重新握手。</p>
       </section>
       <div class="actions">
         <button id="save" type="button">保存配置</button>
