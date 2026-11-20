@@ -53,6 +53,13 @@ var socks5ForwardDialer = &net.Dialer{
 // 返回：
 //   - error: 代理配置错误（协议不支持或 dialer 创建失败）
 func ConfigureTransportProxy(transport *http.Transport, proxyURL *url.URL) error {
+	return ConfigureTransportProxyWithDialer(transport, proxyURL, socks5ForwardDialer)
+}
+
+// ConfigureTransportProxyWithDialer 与 ConfigureTransportProxy 相同，但允许调用方
+// 指定 SOCKS5 底层拨号器（如遵循插件配置的拨号超时与 TCP KeepAlive）。
+// forward 为 nil 时退回默认 socks5ForwardDialer。
+func ConfigureTransportProxyWithDialer(transport *http.Transport, proxyURL *url.URL, forward proxy.Dialer) error {
 	if proxyURL == nil {
 		return nil
 	}
@@ -64,7 +71,10 @@ func ConfigureTransportProxy(transport *http.Transport, proxyURL *url.URL) error
 		return nil
 
 	case "socks5", "socks5h":
-		dialer, err := proxy.FromURL(proxyURL, socks5ForwardDialer)
+		if forward == nil {
+			forward = socks5ForwardDialer
+		}
+		dialer, err := proxy.FromURL(proxyURL, forward)
 		if err != nil {
 			return fmt.Errorf("create socks5 dialer: %w", err)
 		}

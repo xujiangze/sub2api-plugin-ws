@@ -198,8 +198,13 @@ func (p *Pool) Probe(ctx context.Context, cfg pluginconfig.Config) error {
 // buildTransport 构造单个 http.Transport（@0x100519360）。
 //
 // 代理：http/https 走 tr.Proxy 闭包；socks5/socks5h 走 proxyutil
-// （上游宿主同名包，DNS 由代理解析防泄漏）。EnableHTTP2 时显式配置
-// http2 且启用激进 keepalive（Ping 10s / ReadIdle 5s）。
+// （DNS 由代理解析防泄漏），并复用本插件配置的拨号超时与 TCP KeepAlive。
+//
+// v0.4.0 偏离原版：EnableHTTP2 时不再设置激进的 ReadIdleTimeout/PingTimeout。
+// x/net/http2 仅在 ReadIdleTimeout > 0 触发的 PING 超时后执行 closeForLostPing()
+// 并报 "http2: client connection lost"；旧版不仅写反了 5s/10s，还在代理链路
+// 抖动或等待长推理响应头时误杀整条 H2 连接。保持 ReadIdleTimeout=0 关闭主动
+// PING，由 TCP KeepAlive 与请求超时兜底。
 func buildTransport(proxyURL *url.URL, maxConnsHint int32, cfg pluginconfig.Config) (*http.Transport, error) {
 	dialer := &net.Dialer{
 		Timeout:   time.Duration(cfg.DialTimeoutSeconds) * time.Second,
@@ -220,6 +225,7 @@ func buildTransport(proxyURL *url.URL, maxConnsHint int32, cfg pluginconfig.Conf
 		MaxIdleConnsPerHost: cfg.MaxIdleConnectionsPerHost,
 		MaxConnsPerHost:     perHostCap,
 		IdleConnTimeout:     time.Duration(cfg.IdleHTTPConnectionTimeoutSeconds) * time.Second,
+		ForceAttemptHTTP2:   cfg.EnableHTTP2,
 	}
 
 	if proxyURL != nil {
@@ -230,7 +236,7 @@ func buildTransport(proxyURL *url.URL, maxConnsHint int32, cfg pluginconfig.Conf
 				return url.Parse(proxyStr)
 			}
 		case "socks5", "socks5h":
-			if err := proxyutil.ConfigureTransportProxy(tr, proxyURL); err != nil {
+			if err := proxyutil.ConfigureTransportProxyWithDialer(tr, proxyURL, dialer); err != nil {
 				return nil, err
 			}
 		default:
@@ -239,13 +245,20 @@ func buildTransport(proxyURL *url.URL, maxConnsHint int32, cfg pluginconfig.Conf
 	}
 
 	if cfg.EnableHTTP2 {
-		// 二进制直接调用内部 configureTransports；导出等价物是 ConfigureTransports（复数）。
-		t2, err := http2.ConfigureTransports(tr)
-		if err != nil {
+		if _, err := configureHTTP2(tr); err != nil {
 			return nil, err
 		}
-		t2.ReadIdleTimeout = 5 * time.Second
-		t2.PingTimeout = 10 * time.Second
 	}
 	return tr, nil
+}
+
+// configureHTTP2 为 Transport 启用 HTTP/2 且保持 ReadIdleTimeout=0（关闭主动 PING）。
+func configureHTTP2(tr *http.Transport) (*http2.Transport, error) {
+	t2, err := http2.ConfigureTransports(tr)
+	if err != nil {
+		return nil, err
+	}
+	t2.ReadIdleTimeout = 0
+	t2.PingTimeout = 0
+	return t2, nil
 }

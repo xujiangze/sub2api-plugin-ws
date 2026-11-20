@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"golang.org/x/net/html"
+
+	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/timezone"
 )
 
 // 宿主对从未保存过配置的安装下发 {}，配置页只能显示表单自带的默认值；
@@ -65,17 +68,51 @@ func formDefaults(n *html.Node) map[string]string {
 				} else {
 					out[attr(n, "name")] = attr(n, "value")
 				}
-			case "select":
-				out[attr(n, "name")] = selectedOption(n)
+				case "select":
+					out[attr(n, "name")] = selectedOption(n)
+				case "textarea":
+					out[attr(n, "name")] = textContent(n)
+				}
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
 			}
 		}
+		walk(n)
+		return out
+	}
+
+	func textContent(n *html.Node) string {
+		var b strings.Builder
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
+			if c.Type == html.TextNode {
+				b.WriteString(c.Data)
+			}
+		}
+		return strings.TrimSpace(b.String())
+	}
+
+	// ui/assets/timezones.js 与后端内嵌 463 项 IANA 白名单必须逐项一致，防止漂移。
+	func TestUITimezoneListMatchesBackendCatalog(t *testing.T) {
+		raw, err := os.ReadFile("../../ui/assets/timezones.js")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(raw)
+		start := strings.IndexByte(s, '[')
+		end := strings.LastIndexByte(s, ']')
+		if start < 0 || end <= start {
+			t.Fatal("ui/assets/timezones.js 未包含 JSON 数组")
+		}
+		var uiZones []string
+		if err := json.Unmarshal([]byte(s[start:end+1]), &uiZones); err != nil {
+			t.Fatalf("解析 ui/assets/timezones.js 失败: %v", err)
+		}
+		want := timezone.Options()
+		if !slices.Equal(uiZones, want) {
+			t.Fatalf("UI IANA 时区目录（%d 项）与后端目录（%d 项）不一致", len(uiZones), len(want))
 		}
 	}
-	walk(n)
-	return out
-}
 
 func selectedOption(sel *html.Node) string {
 	first := ""

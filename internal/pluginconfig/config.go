@@ -18,6 +18,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/timezone"
 )
 
 // Config 是插件的完整配置。默认值见 Default。
@@ -53,6 +55,11 @@ type Config struct {
 	// 账号级 WS 开关在插件层实现，见 eligibleForWebSocket 的调用方。
 	WebSocketScope    string  `json:"websocket_scope"`    // "all" | "allowlist" | "denylist"
 	WebSocketAccounts []int64 `json:"websocket_accounts"` // allowlist 模式下允许、denylist 模式下排除 WS 的宿主账号 ID
+
+	// 以下为 v0.4.0 本分支扩展（ADR-0002）：插件侧「请求时区绑定」。
+	RequestTimezoneMode      string   `json:"request_timezone_mode"`       // "off" | "egress_auto" | "fixed"
+	FixedRequestTimezone     string   `json:"fixed_request_timezone"`      // fixed 模式必填，须在 463 项 IANA 白名单内
+	RequestTimezoneProbeURLs []string `json:"request_timezone_probe_urls"` // egress_auto 模式可选自定义探测 URL（留空用内置源）
 }
 
 // rawConfig 全部为指针字段：nil 表示用户未设置，用于区分"未出现"与"零值"。
@@ -79,6 +86,9 @@ type rawConfig struct {
 	ExtraHeaders                 map[string]string `json:"extra_headers"`
 	WebSocketScope               *string `json:"websocket_scope"`
 	WebSocketAccounts            []int64 `json:"websocket_accounts"`
+	RequestTimezoneMode          *string  `json:"request_timezone_mode"`
+	FixedRequestTimezone         *string  `json:"fixed_request_timezone"`
+	RequestTimezoneProbeURLs     []string `json:"request_timezone_probe_urls"`
 }
 
 // Default 返回默认配置。
@@ -113,6 +123,9 @@ func Default() Config {
 		ExtraHeaders:                     map[string]string{},
 		WebSocketScope:                   "all",
 		WebSocketAccounts:                []int64{},
+		RequestTimezoneMode:              "egress_auto",
+		FixedRequestTimezone:             "",
+		RequestTimezoneProbeURLs:         []string{},
 	}
 }
 
@@ -217,6 +230,19 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 	if raw.WebSocketAccounts != nil {
 		cfg.WebSocketAccounts = append([]int64(nil), raw.WebSocketAccounts...)
 	}
+	if raw.RequestTimezoneMode != nil {
+		cfg.RequestTimezoneMode = strings.ToLower(strings.TrimSpace(*raw.RequestTimezoneMode))
+	}
+	if raw.FixedRequestTimezone != nil {
+		cfg.FixedRequestTimezone = strings.TrimSpace(*raw.FixedRequestTimezone)
+	}
+	if raw.RequestTimezoneProbeURLs != nil {
+		cleaned := make([]string, 0, len(raw.RequestTimezoneProbeURLs))
+		for _, rawURL := range raw.RequestTimezoneProbeURLs {
+			cleaned = append(cleaned, strings.TrimSpace(rawURL))
+		}
+		cfg.RequestTimezoneProbeURLs = cleaned
+	}
 }
 
 // Validate 校验配置（@0x100513200，错误文案逐字节对齐二进制）。
@@ -300,7 +326,46 @@ func (c Config) Validate() error {
 			return fmt.Errorf("extra_headers[%s] 的值无效", canonical)
 		}
 	}
+	switch c.RequestTimezoneMode {
+	case "off", "egress_auto", "fixed":
+	default:
+		return errors.New("request_timezone_mode 只能是 off、egress_auto 或 fixed")
+	}
+	if c.RequestTimezoneMode == "fixed" {
+		if !timezone.IsAllowed(c.FixedRequestTimezone) {
+			return errors.New("request_timezone_mode=fixed 时 fixed_request_timezone 必须是合法的 IANA 时区")
+		}
+	} else if c.FixedRequestTimezone != "" {
+		return errors.New("仅 request_timezone_mode=fixed 时允许设置 fixed_request_timezone")
+	}
+	if len(c.RequestTimezoneProbeURLs) > 8 {
+		return errors.New("request_timezone_probe_urls 最多 8 个地址")
+	}
+	for _, rawURL := range c.RequestTimezoneProbeURLs {
+		if err := validateProbeURL(rawURL); err != nil {
+			return fmt.Errorf("request_timezone_probe_urls: %w", err)
+		}
+	}
 	return nil
+}
+
+func validateProbeURL(raw string) error {
+	if raw == "" {
+		return errors.New("探测地址不能为空")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("探测地址无效 %q", raw)
+	}
+	if host, _ := splitHostPort(u.Host); host == "" {
+		return fmt.Errorf("探测地址无效 %q", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return nil
+	default:
+		return fmt.Errorf("探测地址仅支持 http 或 https 协议: %q", raw)
+	}
 }
 
 // WSAccountAllowed 判断账号是否允许使用 WS 传输（v0.3.0 扩展）。

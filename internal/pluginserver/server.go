@@ -20,22 +20,26 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	pluginv1 "github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/pkg/pluginapi/v1"
 	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/pluginconfig"
+	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/timezone"
 	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/transport"
 	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/wsbridge"
+	pluginv1 "github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/pkg/pluginapi/v1"
 )
 
 // 插件静态元数据（GetInfo，rodata 常量）。
 const (
 	pluginID      = "local.sub2api.openai-ws-sse-accelerator"
-	pluginVersion = "0.3.8"
+	pluginVersion = "0.4.0"
 	capability    = "openai.oauth.outbound_transport.v1"
 )
 
@@ -47,10 +51,11 @@ const websocketsBeta = "responses_websockets=2026-02-06"
 type Server struct {
 	pluginv1.UnimplementedTransportPluginServer // 仅提供 InitHostServices 的 Unimplemented（本插件不用宿主服务）
 
-	mu  sync.RWMutex          // +0x00
-	cfg pluginconfig.Config   // +0x18（ApplyConfig 写锁下整体替换）
-	tp  *transport.Pool       // +0xc0 出站 HTTP 传输池
-	wsp *wsbridge.Pool        // +0xc8 WebSocket 连接池
+	mu  sync.RWMutex        // +0x00
+	cfg pluginconfig.Config // +0x18（ApplyConfig 写锁下整体替换）
+	tp  *transport.Pool     // +0xc0 出站 HTTP 传输池
+	wsp *wsbridge.Pool      // +0xc8 WebSocket 连接池
+	tz  *timezone.Prober    // v0.4.0：出口 IP 时区探测器（带单飞与缓存）
 }
 
 // New 用默认配置构造 Server。
@@ -58,7 +63,7 @@ func New() *Server {
 	cfg := pluginconfig.Default()
 	tp := transport.New(cfg)
 	wsp := wsbridge.New(cfg, tp)
-	return &Server{cfg: cfg, tp: tp, wsp: wsp}
+	return &Server{cfg: cfg, tp: tp, wsp: wsp, tz: timezone.NewProber()}
 }
 
 // config 读取配置快照（@0x100529070）。
@@ -107,14 +112,21 @@ func (s *Server) ApplyConfig(ctx context.Context, req *pluginv1.ApplyConfigReque
 		return &pluginv1.ApplyConfigResponse{Message: publicError(err)}, nil
 	}
 	s.mu.Lock()
+	clearTZ := s.cfg.RequestTimezoneMode != cfg.RequestTimezoneMode ||
+		!slices.Equal(s.cfg.RequestTimezoneProbeURLs, cfg.RequestTimezoneProbeURLs)
 	s.cfg = cfg
 	s.tp.Apply(cfg)
 	s.wsp.Apply(cfg)
 	s.mu.Unlock()
+	if clearTZ && s.tz != nil {
+		s.tz.Clear()
+	}
 	return &pluginv1.ApplyConfigResponse{Applied: true, Message: "配置已原子应用"}, nil
 }
 
-// TestConfig（@0x100528480）：用临时池 Probe 一次，报告延迟。
+// TestConfig（@0x100528480）：用临时池 Probe 一次，报告延迟；
+// v0.4.0：在 request_timezone_mode=egress_auto 且出口确定（fixed/disabled）时，
+// 顺带执行一次 3 秒出口时区实测并在成功消息中回显（探测失败仅告警不阻断）。
 func (s *Server) TestConfig(ctx context.Context, req *pluginv1.TestConfigRequest) (*pluginv1.TestConfigResponse, error) {
 	cfg, _, err := pluginconfig.Parse(req.GetConfigJson())
 	if err != nil {
@@ -127,7 +139,29 @@ func (s *Server) TestConfig(ctx context.Context, req *pluginv1.TestConfigRequest
 			Success: false, Message: publicError(err), LatencyMs: time.Since(start).Milliseconds(),
 		}, nil
 	}
-	return &pluginv1.TestConfigResponse{Success: true, LatencyMs: time.Since(start).Milliseconds()}, nil
+
+	msg := "传输配置可用"
+	switch cfg.RequestTimezoneMode {
+	case "fixed":
+		msg = fmt.Sprintf("传输配置可用（固定时区：%s）", cfg.FixedRequestTimezone)
+	case "egress_auto":
+		switch cfg.ProxyMode {
+		case "account":
+			msg = "传输配置可用（出口时区将在实际请求时按账号代理识别）"
+		case "fixed", "disabled":
+			resolvedProxy, _, _ := cfg.ResolveProxy("")
+			prober := s.tz
+			if prober == nil {
+				prober = timezone.NewProber()
+			}
+			if tz, perr := prober.ProbeDirect(ctx, resolvedProxy, cfg.RequestTimezoneProbeURLs); perr == nil && tz != "" {
+				msg = fmt.Sprintf("传输配置可用（出口时区：%s）", tz)
+			} else {
+				msg = fmt.Sprintf("传输配置可用（出口时区探测告警：%s，请求将保留原时区）", publicError(perr))
+			}
+		}
+	}
+	return &pluginv1.TestConfigResponse{Success: true, Message: msg, LatencyMs: time.Since(start).Milliseconds()}, nil
 }
 
 // ---------- Forward 主状态机（@0x100528740） ----------
@@ -156,7 +190,7 @@ func (s *Server) Forward(stream pluginv1.TransportPlugin_ForwardServer) error {
 		return sendForwardError(stream, "PLUGIN_REQUEST_BODY", publicError(err), false)
 	}
 	if eligibleForWebSocket(start, body, cfg) {
-		started, err := s.forwardWebSocket(stream, start, body, cfg)
+		started, wsSent, err := s.forwardWebSocket(stream, start, body, cfg)
 		switch {
 		case err == nil:
 			return nil
@@ -164,12 +198,12 @@ func (s *Server) Forward(stream pluginv1.TransportPlugin_ForwardServer) error {
 			// 响应已开始（Start 帧已发出），无法回退
 			return sendForwardError(stream, "PLUGIN_WS_STREAM", publicError(err), true)
 		case cfg.HTTPFallbackBeforeFirstEvent:
-			return s.forwardHTTP(stream, start, body, cfg) // 首事件前失败 → 透明回退 HTTP
+			return s.forwardHTTP(stream, start, body, cfg, wsSent) // 首事件前失败 → 透明回退 HTTP
 		default:
-			return sendForwardError(stream, "PLUGIN_WS_PREFLIGHT", publicError(err), true)
+			return sendForwardError(stream, "PLUGIN_WS_PREFLIGHT", publicError(err), wsSent)
 		}
 	}
-	return s.forwardHTTP(stream, start, body, cfg)
+	return s.forwardHTTP(stream, start, body, cfg, false)
 }
 
 // sendForwardError 发送错误帧并正常结束流（发送失败也返回 nil 终止）。
@@ -243,8 +277,14 @@ func prepareWebSocketPayload(body []byte) (payload []byte, previousResponseID st
 	m["type"] = json.RawMessage(`"response.create"`)
 	var prev string
 	_ = json.Unmarshal(m["previous_response_id"], &prev)
-	payload, err = json.Marshal(m)
-	return payload, strings.TrimSpace(prev), err
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
+		return nil, "", err
+	}
+	payload = bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
+	return payload, strings.TrimSpace(prev), nil
 }
 
 // wsLease 是 forwardWebSocket 对连接租用的最小依赖，便于单测注入假实现。
@@ -295,21 +335,26 @@ func readFirstEvent(lease wsLease, ctx context.Context, pending *[][]byte) (doc 
 }
 
 // forwardWebSocket（@0x100529770）—— 主力路径。
-// 返回 started 表示响应 Start 帧是否已发给宿主（决定能否回退 HTTP）。
+// 返回 started 表示响应 Start 帧是否已发给宿主（决定能否回退 HTTP）；
+// sent 表示是否已向线上写出 WS 请求帧（用于回退或预检失败时的 RequestSent 契约）。
 func (s *Server) forwardWebSocket(
 	stream pluginv1.TransportPlugin_ForwardServer,
 	start *pluginv1.ForwardRequestStart,
 	body []byte,
 	cfg pluginconfig.Config,
-) (started bool, err error) {
+) (started bool, sent bool, err error) {
 
 	payload, prevID, err := prepareWebSocketPayload(body)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	wsURL, err := websocketURL(start.GetUrl())
 	if err != nil {
-		return false, err
+		return false, false, err
+	}
+	resolvedProxy, _, err := cfg.ResolveProxy(start.GetProxyUrl())
+	if err != nil {
+		return false, false, err
 	}
 	header := headersFromProto(start.GetHeaders())
 	// WS 升级请求语义与 HTTP 不同，删掉这三个头
@@ -321,12 +366,24 @@ func (s *Server) forwardWebSocket(
 		header.Set(k, v)
 	}
 
+	hasBodyTarget := cfg.RequestTimezoneMode != "off" && timezone.HasBodyTimezoneTarget(payload)
+	var beforeDial wsbridge.BeforeDialFunc
+	if cfg.RequestTimezoneMode != "off" {
+		beforeDial = func(dctx context.Context, hdr http.Header) string {
+			tz := s.resolveRequestTimezone(dctx, cfg, resolvedProxy, timezone.HasTimezoneHeader(hdr), hasBodyTarget)
+			if tz != "" {
+				timezone.RewriteHeaders(hdr, tz)
+			}
+			return tz
+		}
+	}
+
 	ctx := stream.Context()
-	lease, handshake, err := s.wsp.Acquire(ctx, wsURL, header,
+	lease, handshake, err := s.wsp.AcquireWithBeforeDial(ctx, wsURL, header,
 		start.GetAccountId(), start.GetAccountConcurrency(), start.GetProxyUrl(), prevID,
-		webSocketRequestScope(header, payload))
+		webSocketRequestScope(header, payload), beforeDial)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 
 	// 任何非终态退出（含 panic 安全路径外的错误）都把连接标记为损坏。
@@ -337,12 +394,33 @@ func (s *Server) forwardWebSocket(
 		}
 	}()
 
+	// 按连接钉定时区（或固定时区）保守改写本轮 response.create 负载。
+	if hasBodyTarget {
+		var tz string
+		switch cfg.RequestTimezoneMode {
+		case "fixed":
+			tz = cfg.FixedRequestTimezone
+		case "egress_auto":
+			tz = lease.Timezone()
+			if tz == "" && s.tz != nil {
+				// 建连时探测失败或前几轮无时区目标时，在此补探并钉定到本连接。
+				if probed := s.tz.Resolve(ctx, resolvedProxy, cfg.RequestTimezoneProbeURLs); probed != "" {
+					tz = lease.PinTimezone(probed)
+				}
+			}
+		}
+		if tz != "" {
+			payload, _ = timezone.RewriteBody(payload, tz)
+		}
+	}
+
 	// ---- 写请求（dial 超时约束写阶段）----
+	sent = true
 	wctx, cancelW := context.WithTimeout(ctx, time.Duration(cfg.DialTimeoutSeconds)*time.Second)
 	err = lease.Write(wctx, payload)
 	cancelW()
 	if err != nil {
-		return false, err
+		return false, true, err
 	}
 
 	// ---- 首读（first_event_timeout_seconds 约束整个首事件窗口）----
@@ -351,7 +429,7 @@ func (s *Server) forwardWebSocket(
 	doc, typ, respID, err := readFirstEvent(lease, rctx, &pending)
 	cancelR()
 	if err != nil {
-		return false, err
+		return false, true, err
 	}
 
 	// ---- 构造合成 SSE 响应头并发 Start 帧 ----
@@ -372,7 +450,7 @@ func (s *Server) forwardWebSocket(
 			Headers: headersToProto(respHeader), ContentLength: -1,
 		}},
 	}); err != nil {
-		return false, err
+		return false, true, err
 	}
 	started = true
 
@@ -381,7 +459,7 @@ func (s *Server) forwardWebSocket(
 	var total int64
 	terminal, lastID, err := pumpWSEvents(stream, lease, cfg, doc, typ, respID, &pending, &total)
 	if terminal == "" {
-		return true, err
+		return true, true, err
 	}
 	// 终态必须是消息内最后一个文档；仍有尾随文档的连接不可复用
 	//（对齐宿主原生转发器对终态后尾随内容的处理）。
@@ -391,7 +469,7 @@ func (s *Server) forwardWebSocket(
 		lease.MarkBroken()
 	}
 	completedOK = true
-	return true, sendEnd(stream, total, streamStart)
+	return true, true, sendEnd(stream, total, streamStart)
 }
 
 // pumpWSEvents 事件循环：把上游事件文档逐条转成 SSE 帧写出，直到终态、
@@ -466,27 +544,61 @@ func terminalReusable(typ string) bool {
 }
 
 // forwardHTTP（@0x10052ab20）：HTTP 直传（非流式请求 + WS 回退路径）。
+// v0.4.0：
+//   - 按插件请求时区绑定配置改写已有时区头与 JSON 请求体；
+//   - 通过 httptrace 区分是否已向链路写入请求字节：发包前命中死连接/建连失败
+//     先清理本桶空闲连接并原地重拨一次，仍未发包即失败时按 priorSent 上报
+//     RequestSent（纯 HTTP 路径为 false，允许宿主安全回退代理或切换账号）；
+//     已发包后严守 RequestSent=true，绝不重放。
 func (s *Server) forwardHTTP(
 	stream pluginv1.TransportPlugin_ForwardServer,
 	start *pluginv1.ForwardRequestStart,
 	body []byte,
 	cfg pluginconfig.Config,
+	priorSent bool,
 ) error {
 	ctx := stream.Context()
 	req, err := buildHTTPRequest(ctx, start, body, cfg)
 	if err != nil {
-		return sendForwardError(stream, "PLUGIN_PROXY", publicError(err), false)
+		return sendForwardError(stream, "PLUGIN_PROXY", publicError(err), priorSent)
+	}
+	if cfg.RequestTimezoneMode != "off" {
+		resolvedProxy, _, _ := cfg.ResolveProxy(start.GetProxyUrl())
+		isJSON := start.GetHasBody() && isJSONContentType(req.Header.Get("Content-Type"))
+		hasHdr := timezone.HasTimezoneHeader(req.Header)
+		hasBody := isJSON && timezone.HasBodyTimezoneTarget(body)
+		if tz := s.resolveRequestTimezone(ctx, cfg, resolvedProxy, hasHdr, hasBody); tz != "" {
+			timezone.RewriteHeaders(req.Header, tz)
+			if hasBody {
+				if rewritten, changed := timezone.RewriteBody(body, tz); changed {
+					body = rewritten
+					req.Body = io.NopCloser(bytes.NewReader(body))
+					req.GetBody = func() (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(body)), nil
+					}
+					req.ContentLength = int64(len(body))
+					req.Header.Del("Content-Length")
+				}
+			}
+		}
 	}
 	client, release, _, err := s.tp.Acquire(start.GetAccountId(), start.GetAccountConcurrency(), start.GetProxyUrl())
 	if err != nil {
-		return sendForwardError(stream, "PLUGIN_PROXY", publicError(err), false)
+		return sendForwardError(stream, "PLUGIN_PROXY", publicError(err), priorSent)
 	}
 	defer release()
 
 	reqStart := time.Now()
-	resp, err := client.Do(req)
+	resp, wrote, err := doHTTPAttempt(client, req)
+	if err != nil && !wrote && ctx.Err() == nil {
+		// 发包前失败（例如复用已死连接或建连抖动）：清理该桶空闲连接并安全重试一次。
+		client.CloseIdleConnections()
+		if retryReq, rerr := cloneRequestForRetry(req); rerr == nil {
+			resp, wrote, err = doHTTPAttempt(client, retryReq)
+		}
+	}
 	if err != nil {
-		return sendForwardError(stream, "PLUGIN_UPSTREAM_TRANSPORT", publicError(err), true)
+		return sendForwardError(stream, "PLUGIN_UPSTREAM_TRANSPORT", publicError(err), priorSent || wrote)
 	}
 	if resp == nil {
 		return sendForwardError(stream, "PLUGIN_EMPTY_RESPONSE", "上游未返回响应", true)
@@ -518,6 +630,52 @@ func (s *Server) forwardHTTP(
 		}
 	}
 	return sendEnd(stream, total, reqStart)
+}
+
+func (s *Server) resolveRequestTimezone(ctx context.Context, cfg pluginconfig.Config, proxyURL *url.URL, hasHeader, hasBody bool) string {
+	switch cfg.RequestTimezoneMode {
+	case "fixed":
+		return cfg.FixedRequestTimezone
+	case "egress_auto":
+		if (!hasHeader && !hasBody) || s.tz == nil {
+			return ""
+		}
+		return s.tz.Resolve(ctx, proxyURL, cfg.RequestTimezoneProbeURLs)
+	default:
+		return ""
+	}
+}
+
+func isJSONContentType(ct string) bool {
+	ct = strings.TrimSpace(strings.ToLower(ct))
+	return ct == "" || strings.HasPrefix(ct, "application/json")
+}
+
+func doHTTPAttempt(client *http.Client, req *http.Request) (*http.Response, bool, error) {
+	var wrote atomic.Bool
+	trace := &httptrace.ClientTrace{
+		WroteHeaders: func() { wrote.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wrote.Store(true)
+			}
+		},
+	}
+	traced := req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	resp, err := client.Do(traced)
+	return resp, wrote.Load(), err
+}
+
+func cloneRequestForRetry(req *http.Request) (*http.Request, error) {
+	clone := req.Clone(req.Context())
+	if req.GetBody != nil {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		clone.Body = body
+	}
+	return clone, nil
 }
 
 // ---------- 辅助函数 ----------

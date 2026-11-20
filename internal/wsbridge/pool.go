@@ -14,6 +14,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +57,9 @@ type conn struct {
 	stickyKeys map[string]struct{} // +0x40 反向索引：本连接承接的粘性 key
 	baseKey    string
 	scope      RequestScope
+
+	tzMu sync.Mutex
+	tz   string // 连接钉定时区（ADR-0002：建连或首帧补探确定后贯穿本连接生命周期）
 }
 
 // Pool 是按连接身份指纹分桶的 WebSocket 连接池。
@@ -131,8 +135,15 @@ func dialSettingsChanged(old, cfg pluginconfig.Config) bool {
 		old.FixedProxyURL != cfg.FixedProxyURL ||
 		old.TCPKeepAliveSeconds != cfg.TCPKeepAliveSeconds ||
 		old.MaxWebSocketMessageBytes != cfg.MaxWebSocketMessageBytes ||
-		!maps.Equal(old.ExtraHeaders, cfg.ExtraHeaders)
+		!maps.Equal(old.ExtraHeaders, cfg.ExtraHeaders) ||
+		old.RequestTimezoneMode != cfg.RequestTimezoneMode ||
+		old.FixedRequestTimezone != cfg.FixedRequestTimezone ||
+		!slices.Equal(old.RequestTimezoneProbeURLs, cfg.RequestTimezoneProbeURLs)
 }
+
+// BeforeDialFunc 仅在新建 WS 连接拨号前执行，用于按实际出口改写握手头并返回
+// 要钉定在该连接上的时区。命中粘性或空闲池复用时不调用。
+type BeforeDialFunc func(ctx context.Context, header http.Header) string
 
 // Acquire 租用一条上游连接（@0x100525ab0）。
 //
@@ -151,6 +162,13 @@ func dialSettingsChanged(old, cfg pluginconfig.Config) bool {
 // 显式冲突的字段仍须拒绝。
 func (p *Pool) Acquire(ctx context.Context, rawURL string, header http.Header,
 	accountID int64, concurrency int32, proxyURL, prevResponseID string, requestScope RequestScope) (*Lease, http.Header, error) {
+	return p.AcquireWithBeforeDial(ctx, rawURL, header, accountID, concurrency, proxyURL, prevResponseID, requestScope, nil)
+}
+
+// AcquireWithBeforeDial 与 Acquire 相同，但允许在新拨号前注入握手钩子并钉定连接时区。
+func (p *Pool) AcquireWithBeforeDial(ctx context.Context, rawURL string, header http.Header,
+	accountID int64, concurrency int32, proxyURL, prevResponseID string, requestScope RequestScope,
+	beforeDial BeforeDialFunc) (*Lease, http.Header, error) {
 
 	if p == nil || p.transport == nil {
 		return nil, nil, errors.New("WebSocket 连接池未初始化")
@@ -192,13 +210,17 @@ func (p *Pool) Acquire(ctx context.Context, rawURL string, header http.Header,
 
 	// ---- 路径 3：新拨号 ----
 	cfg := p.config()
-	dialCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.DialTimeoutSeconds)*time.Second)
-	defer cancel()
-
 	hdr := make(http.Header, len(header))
 	for k, vv := range header {
-		hdr[k] = vv
+		hdr[k] = append([]string(nil), vv...)
 	}
+	var pinnedTZ string
+	if beforeDial != nil {
+		pinnedTZ = beforeDial(ctx, hdr)
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.DialTimeoutSeconds)*time.Second)
+	defer cancel()
 
 	wsConn, resp, err := websocket.Dial(dialCtx, rawURL, &websocket.DialOptions{
 		HTTPClient:      httpClient,
@@ -227,6 +249,7 @@ func (p *Pool) Acquire(ctx context.Context, rawURL string, header http.Header,
 		stickyKeys: make(map[string]struct{}),
 		baseKey:    baseKey,
 		scope:      requestScope,
+		tz:         pinnedTZ,
 	}
 	p.mu.Lock()
 	p.all[c] = struct{}{}
@@ -388,6 +411,30 @@ func (l *Lease) MarkBroken() {
 	l.once.Do(func() {
 		l.pool.release(l.c, "", true)
 	})
+}
+
+// Timezone 返回本连接已钉定的时区；未钉定时返回空串。
+func (l *Lease) Timezone() string {
+	if l == nil || l.c == nil {
+		return ""
+	}
+	l.c.tzMu.Lock()
+	defer l.c.tzMu.Unlock()
+	return l.c.tz
+}
+
+// PinTimezone 将时区钉定在本连接上（仅当尚未钉定时生效，保证连接生命周期内恒定）。
+// 返回最终生效的钉定时区。
+func (l *Lease) PinTimezone(tz string) string {
+	if l == nil || l.c == nil {
+		return ""
+	}
+	l.c.tzMu.Lock()
+	defer l.c.tzMu.Unlock()
+	if l.c.tz == "" && tz != "" {
+		l.c.tz = tz
+	}
+	return l.c.tz
 }
 
 // connectionKey 的身份头使用长度前缀编码，稳定请求字段和路由提示

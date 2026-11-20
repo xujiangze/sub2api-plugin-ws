@@ -232,9 +232,17 @@ func TestApplyRetiresConnectionsWhenDialSettingsChange(t *testing.T) {
 		{"proxy mode", func(c *pluginconfig.Config) { c.ProxyMode = "disabled" }},
 		{"extra headers", func(c *pluginconfig.Config) { c.ExtraHeaders = map[string]string{"X-Test": "1"} }},
 		{"message limit", func(c *pluginconfig.Config) { c.MaxWebSocketMessageBytes *= 2 }},
-		{"tcp keepalive", func(c *pluginconfig.Config) { c.TCPKeepAliveSeconds++ }},
-		{"websocket disabled", func(c *pluginconfig.Config) { c.WebSocketEnabled = false }},
-	} {
+			{"tcp keepalive", func(c *pluginconfig.Config) { c.TCPKeepAliveSeconds++ }},
+			{"websocket disabled", func(c *pluginconfig.Config) { c.WebSocketEnabled = false }},
+			{"timezone mode", func(c *pluginconfig.Config) { c.RequestTimezoneMode = "off" }},
+			{"fixed timezone", func(c *pluginconfig.Config) {
+				c.RequestTimezoneMode = "fixed"
+				c.FixedRequestTimezone = "Asia/Singapore"
+			}},
+			{"timezone probe urls", func(c *pluginconfig.Config) {
+				c.RequestTimezoneProbeURLs = []string{"https://ipwho.is/"}
+			}},
+		} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, rawURL := newEchoPool(t)
 			active := acquireEcho(t, p, rawURL)
@@ -381,7 +389,89 @@ func TestApplyAndReleaseDoNotWaitForCloseHandshake(t *testing.T) {
 	}
 	started = time.Now()
 	active.Release("")
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("releasing a retired connection waited %s for a close handshake", elapsed)
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("releasing a retired connection waited %s for a close handshake", elapsed)
+		}
 	}
-}
+
+	func TestAcquireWithBeforeDialPinsTimezoneOnlyOnNewDial(t *testing.T) {
+		var seenHeaders []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenHeaders = append(seenHeaders, r.Header.Get("X-Timezone"))
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for {
+				typ, msg, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				if err := c.Write(ctx, typ, msg); err != nil {
+					return
+				}
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		cfg := pluginconfig.Default()
+		p := New(cfg, transport.New(cfg))
+		t.Cleanup(func() { closeAll(p) })
+		rawURL := "ws" + server.URL[4:]
+
+		dialHooks := 0
+		origHdr := http.Header{"X-Timezone": {"Asia/Shanghai"}}
+		lease1, _, err := p.AcquireWithBeforeDial(context.Background(), rawURL, origHdr, 8, 2, "", "", RequestScope{}, func(_ context.Context, hdr http.Header) string {
+			dialHooks++
+			hdr.Set("X-Timezone", "America/Los_Angeles")
+			return "America/Los_Angeles"
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if origHdr.Get("X-Timezone") != "Asia/Shanghai" {
+			t.Fatal("beforeDial 不应修改调用方原始 header")
+		}
+		if dialHooks != 1 || len(seenHeaders) != 1 || seenHeaders[0] != "America/Los_Angeles" {
+			t.Fatalf("握手前钩子未生效: hooks=%d headers=%v", dialHooks, seenHeaders)
+		}
+		if got := lease1.Timezone(); got != "America/Los_Angeles" {
+			t.Fatalf("钉定时区=%q，期望 America/Los_Angeles", got)
+		}
+		// 已钉定的时区不可被二次覆盖。
+		if got := lease1.PinTimezone("Asia/Tokyo"); got != "America/Los_Angeles" {
+			t.Fatalf("已钉定时区被覆盖为 %q", got)
+		}
+		lease1.Release("resp-tz-1")
+
+		// 粘性复用同一连接：不得再次触发 beforeDial，沿用已钉定时区。
+		lease2, _, err := p.AcquireWithBeforeDial(context.Background(), rawURL, origHdr, 8, 2, "", "resp-tz-1", RequestScope{}, func(_ context.Context, hdr http.Header) string {
+			dialHooks++
+			return "Europe/London"
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease2.MarkBroken()
+		if dialHooks != 1 || lease2.c != lease1.c || lease2.Timezone() != "America/Los_Angeles" {
+			t.Fatalf("复用连接应跳过 beforeDial 并保留钉定时区: hooks=%d tz=%q", dialHooks, lease2.Timezone())
+		}
+
+		// 若建连时未钉定（空串），发帧补探后允许钉定一次。
+		lease3, _, err := p.AcquireWithBeforeDial(context.Background(), rawURL, http.Header{}, 9, 2, "", "", RequestScope{}, func(_ context.Context, hdr http.Header) string {
+			return ""
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease3.MarkBroken()
+		if lease3.Timezone() != "" {
+			t.Fatalf("空钉定期望空串，得到 %q", lease3.Timezone())
+		}
+		if got := lease3.PinTimezone("Asia/Tokyo"); got != "Asia/Tokyo" {
+			t.Fatalf("惰性钉定失败，得到 %q", got)
+		}
+	}

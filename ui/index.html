@@ -15,6 +15,7 @@
         <h2>传输加速</h2>
         <label class="check"><input name="websocket_enabled" type="checkbox" checked> 启用上游 WebSocket v2</label>
         <label class="check"><input name="http_fallback_before_first_event" type="checkbox" checked> 首事件前失败时回退 HTTP</label>
+        <label class="check"><input name="enable_http2" type="checkbox" checked> HTTP 路径启用 HTTP/2（关闭后退回 HTTP/1.1；已取消主动 PING）</label>
         <label>WS 适用范围
           <select name="websocket_scope">
             <option value="all" selected>全部 OpenAI OAuth 账号</option>
@@ -39,7 +40,25 @@
           <label>每身份桶空闲 WS<input name="max_idle_websockets_per_account" type="number" min="0" max="128" value="4"></label>
           <label>最大 WS 消息（字节）<input name="max_websocket_message_bytes" type="number" min="1048576" value="16777216"></label>
         </div>
-        <p class="hint">空闲超时从请求完成、连接归还后计时，不限制单次请求的总时长。首事件之后每次完整 WS 消息读取受读取超时限制；0 表示不限。保存或测试配置不会中断进行中的请求；修改出站代理、最大 WS 消息、关闭 WS，或名单变化使某些账号不再走 WS 时，相关 WS 在当前请求结束后关闭，下一次请求重新握手。</p>
+        <p class="hint">空闲超时从请求完成、连接归还后计时，不限制单次请求的总时长。首事件之后每次完整 WS 消息读取受读取超时限制；0 表示不限。保存或测试配置不会中断进行中的请求；修改出站代理、最大 WS 消息、请求时区设置、关闭 WS，或名单变化使某些账号不再走 WS 时，相关 WS 在当前请求结束后关闭，下一次请求重新握手。</p>
+      </section>
+      <section>
+        <h2>请求时区绑定</h2>
+        <p class="hint">默认按插件实际出口 IP 自动识别 IANA 时区，也可固定时区或关闭。开启时同时覆盖 WS 与 HTTP 转发，仅替换请求中已有的 &lt;environment_context&gt; 时区、网页搜索 user_location.timezone 及受支持的时区请求头（Oai-Client-Timezone、X-Openai-Timezone、X-Timezone）；保留日期与普通对话，不主动新增字段，探测失败时保留原文。若宿主后台同时开启「手动时区模式」，插件开启后会以插件规则覆盖，建议在宿主侧关闭手动模式以免互相覆盖。此功能不保证改善模型表现。</p>
+        <label>时区来源
+          <select name="request_timezone_mode">
+            <option value="egress_auto" selected>自动：跟随出口 IP</option>
+            <option value="fixed">固定：使用指定 IANA 时区</option>
+            <option value="off">关闭：不改写请求时区</option>
+          </select>
+        </label>
+        <label id="fixed-timezone-row" hidden>固定 IANA 时区
+          <input name="fixed_request_timezone" list="iana-timezones" placeholder="如：Asia/Singapore（可输入关键词筛选 463 项 IANA 时区）" autocomplete="off">
+          <datalist id="iana-timezones"></datalist>
+        </label>
+        <label id="timezone-probe-urls-row">自定义出口时区探测地址（可选）
+          <textarea name="request_timezone_probe_urls" rows="2" placeholder="留空使用内置默认源（ip-api.com → ipwho.is）；支持逗号或换行分隔，最多 8 个 http/https 地址，自动兼容常见 JSON 时区字段，支持自建内网 GeoIP"></textarea>
+        </label>
       </section>
       <div class="actions">
         <button id="save" type="button">保存配置</button>
@@ -49,6 +68,7 @@
     <output id="status" role="status"></output>
   </main>
   <script src="assets/bridge-v1.js"></script>
+  <script src="assets/timezones.js"></script>
   <script src="assets/app.js"></script>
 </body>
 </html>

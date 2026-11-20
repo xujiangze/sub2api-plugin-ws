@@ -151,3 +151,58 @@ func TestParseAccountsOverLimit(t *testing.T) {
 		t.Fatalf("超过 1024 个账号应报错，得到 %v", err)
 	}
 }
+
+func TestParseRequestTimezoneSettings(t *testing.T) {
+	// 默认为 egress_auto，固定时区与自定义探针为空。
+	cfg, _, err := Parse(nil)
+	if err != nil {
+		t.Fatalf("Parse(nil): %v", err)
+	}
+	if cfg.RequestTimezoneMode != "egress_auto" || cfg.FixedRequestTimezone != "" || len(cfg.RequestTimezoneProbeURLs) != 0 {
+		t.Fatalf("默认时区配置异常: mode=%q fixed=%q urls=%v", cfg.RequestTimezoneMode, cfg.FixedRequestTimezone, cfg.RequestTimezoneProbeURLs)
+	}
+
+	// fixed 合法 IANA 时区通过，大小写模式归一化。
+	fixedCfg, _, err := Parse([]byte(`{"request_timezone_mode":"Fixed","fixed_request_timezone":"Asia/Singapore"}`))
+	if err != nil {
+		t.Fatalf("合法 fixed 时区配置被拒: %v", err)
+	}
+	if fixedCfg.RequestTimezoneMode != "fixed" || fixedCfg.FixedRequestTimezone != "Asia/Singapore" {
+		t.Fatalf("fixed 解析异常: %+v", fixedCfg)
+	}
+
+	// 自定义探针 URL 允许内网/回环自建 GeoIP。
+	probeCfg, _, err := Parse([]byte(`{"request_timezone_mode":"egress_auto","request_timezone_probe_urls":[" http://127.0.0.1:8080/geo ","https://ipwho.is/"]}`))
+	if err != nil {
+		t.Fatalf("合法自定义探针被拒: %v", err)
+	}
+	if len(probeCfg.RequestTimezoneProbeURLs) != 2 || probeCfg.RequestTimezoneProbeURLs[0] != "http://127.0.0.1:8080/geo" {
+		t.Fatalf("探针 URL 归一化异常: %v", probeCfg.RequestTimezoneProbeURLs)
+	}
+
+	// off 模式允许保留自定义探针（便于临时关闭不丢失配置），但不允许设置 fixed_request_timezone。
+	if _, _, err := Parse([]byte(`{"request_timezone_mode":"off","request_timezone_probe_urls":["https://ipwho.is/"]}`)); err != nil {
+		t.Fatalf("off 模式保留探针 URL 应合法: %v", err)
+	}
+
+	badCases := []struct {
+		name string
+		json string
+		want string
+	}{
+		{"非法模式", `{"request_timezone_mode":"manual"}`, "request_timezone_mode"},
+		{"fixed 缺时区", `{"request_timezone_mode":"fixed"}`, "IANA"},
+		{"fixed 非法时区", `{"request_timezone_mode":"fixed","fixed_request_timezone":"Mars/Phobos"}`, "IANA"},
+		{"egress_auto 带固定时区", `{"request_timezone_mode":"egress_auto","fixed_request_timezone":"Asia/Singapore"}`, "fixed_request_timezone"},
+		{"off 带固定时区", `{"request_timezone_mode":"off","fixed_request_timezone":"Asia/Singapore"}`, "fixed_request_timezone"},
+		{"探针空串", `{"request_timezone_probe_urls":[""]}`, "不能为空"},
+		{"探针非 http/https", `{"request_timezone_probe_urls":["socks5://127.0.0.1:1080"]}`, "http 或 https"},
+		{"探针缺 host", `{"request_timezone_probe_urls":["https:///geo"]}`, "无效"},
+		{"探针超 8 个", `{"request_timezone_probe_urls":["https://a/1","https://a/2","https://a/3","https://a/4","https://a/5","https://a/6","https://a/7","https://a/8","https://a/9"]}`, "最多 8 个"},
+	}
+	for _, tc := range badCases {
+		if _, _, err := Parse([]byte(tc.json)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: 期望包含 %q 的错误，得到 %v", tc.name, tc.want, err)
+		}
+	}
+}
