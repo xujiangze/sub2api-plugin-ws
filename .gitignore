@@ -1,2 +1,8 @@
 /openai-ws-sse-accelerator
 *.s2plugin
+
+# Local metadata, investigation artifacts, and generated output
+.DS_Store
+.h2probe/
+.zcode/
+dist/
