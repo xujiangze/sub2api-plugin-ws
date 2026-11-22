@@ -60,6 +60,9 @@ type Config struct {
 	RequestTimezoneMode      string   `json:"request_timezone_mode"`       // "off" | "egress_auto" | "fixed"
 	FixedRequestTimezone     string   `json:"fixed_request_timezone"`      // fixed 模式必填，须在 463 项 IANA 白名单内
 	RequestTimezoneProbeURLs []string `json:"request_timezone_probe_urls"` // egress_auto 模式可选自定义探测 URL（留空用内置源）
+
+	// 仅对 gpt-6.2-sol、gpt-6.2-astra 的已知默认指令全文启用缓存修复，默认关闭。
+	GPT62CacheDefaultInstructions bool `json:"gpt62_cache_default_instructions"`
 }
 
 // rawConfig 全部为指针字段：nil 表示用户未设置，用于区分"未出现"与"零值"。
@@ -89,6 +92,7 @@ type rawConfig struct {
 	RequestTimezoneMode          *string  `json:"request_timezone_mode"`
 	FixedRequestTimezone         *string  `json:"fixed_request_timezone"`
 	RequestTimezoneProbeURLs     []string `json:"request_timezone_probe_urls"`
+	GPT62CacheDefaultInstructions *bool   `json:"gpt62_cache_default_instructions"`
 }
 
 // Default 返回默认配置。
@@ -126,6 +130,7 @@ func Default() Config {
 		RequestTimezoneMode:              "egress_auto",
 		FixedRequestTimezone:             "",
 		RequestTimezoneProbeURLs:         []string{},
+		GPT62CacheDefaultInstructions:    false,
 	}
 }
 
@@ -242,6 +247,9 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 			cleaned = append(cleaned, strings.TrimSpace(rawURL))
 		}
 		cfg.RequestTimezoneProbeURLs = cleaned
+	}
+	if raw.GPT62CacheDefaultInstructions != nil {
+		cfg.GPT62CacheDefaultInstructions = *raw.GPT62CacheDefaultInstructions
 	}
 }
 

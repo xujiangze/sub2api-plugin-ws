@@ -9,6 +9,7 @@
 //     包装方法证明按值嵌入）；
 //   - isTerminal 六种终态（含 canceled 单/双 l 两种拼写）为内联比较，
 //     仅 completed/done 允许连接回池复用。
+//
 // 证据见 docs/pluginserver-analysis.md。
 package pluginserver
 
@@ -29,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/codexcache"
 	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/pluginconfig"
 	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/timezone"
 	"github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/internal/transport"
@@ -39,7 +41,7 @@ import (
 // 插件静态元数据（GetInfo，rodata 常量）。
 const (
 	pluginID      = "local.sub2api.openai-ws-sse-accelerator"
-	pluginVersion = "0.4.0"
+	pluginVersion = "0.4.1"
 	capability    = "openai.oauth.outbound_transport.v1"
 )
 
@@ -51,11 +53,12 @@ const websocketsBeta = "responses_websockets=2026-02-06"
 type Server struct {
 	pluginv1.UnimplementedTransportPluginServer // 仅提供 InitHostServices 的 Unimplemented（本插件不用宿主服务）
 
-	mu  sync.RWMutex        // +0x00
-	cfg pluginconfig.Config // +0x18（ApplyConfig 写锁下整体替换）
-	tp  *transport.Pool     // +0xc0 出站 HTTP 传输池
-	wsp *wsbridge.Pool      // +0xc8 WebSocket 连接池
-	tz  *timezone.Prober    // v0.4.0：出口 IP 时区探测器（带单飞与缓存）
+	mu               sync.RWMutex        // +0x00
+	cfg              pluginconfig.Config // +0x18（ApplyConfig 写锁下整体替换）
+	tp               *transport.Pool     // +0xc0 出站 HTTP 传输池
+	wsp              *wsbridge.Pool      // +0xc8 WebSocket 连接池
+	tz               *timezone.Prober    // v0.4.0：出口 IP 时区探测器（带单飞与缓存）
+	instructionCache *codexcache.Cache   // 仅保存已完成响应链的指令版本证明
 }
 
 // New 用默认配置构造 Server。
@@ -63,14 +66,14 @@ func New() *Server {
 	cfg := pluginconfig.Default()
 	tp := transport.New(cfg)
 	wsp := wsbridge.New(cfg, tp)
-	return &Server{cfg: cfg, tp: tp, wsp: wsp, tz: timezone.NewProber()}
+	return &Server{cfg: cfg, tp: tp, wsp: wsp, tz: timezone.NewProber(), instructionCache: codexcache.New(codexcache.Options{})}
 }
 
-// config 读取配置快照（@0x100529070）。
-func (s *Server) config() pluginconfig.Config {
+// Cache generations travel with the config snapshot, including in-flight turns.
+func (s *Server) forwardConfig() (pluginconfig.Config, *codexcache.Cache) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	return s.cfg, s.instructionCache
 }
 
 // ---------- gRPC 配置面 ----------
@@ -114,6 +117,10 @@ func (s *Server) ApplyConfig(ctx context.Context, req *pluginv1.ApplyConfigReque
 	s.mu.Lock()
 	clearTZ := s.cfg.RequestTimezoneMode != cfg.RequestTimezoneMode ||
 		!slices.Equal(s.cfg.RequestTimezoneProbeURLs, cfg.RequestTimezoneProbeURLs)
+	if s.cfg.GPT62CacheDefaultInstructions != cfg.GPT62CacheDefaultInstructions {
+		// Old requests retain their old cache; they cannot repopulate a new generation.
+		s.instructionCache = codexcache.New(codexcache.Options{})
+	}
 	s.cfg = cfg
 	s.tp.Apply(cfg)
 	s.wsp.Apply(cfg)
@@ -184,13 +191,13 @@ func (s *Server) Forward(stream pluginv1.TransportPlugin_ForwardServer) error {
 	if start.GetPlatform() != "openai" || start.GetAccountType() != "oauth" {
 		return sendForwardError(stream, "PLUGIN_SCOPE_MISMATCH", "插件仅处理 OpenAI OAuth 账号", false)
 	}
-	cfg := s.config()
+	cfg, instructionCache := s.forwardConfig()
 	body, err := receiveRequestBody(stream, start.GetHasBody(), cfg.MaxRequestBodyBytes)
 	if err != nil {
 		return sendForwardError(stream, "PLUGIN_REQUEST_BODY", publicError(err), false)
 	}
 	if eligibleForWebSocket(start, body, cfg) {
-		started, wsSent, err := s.forwardWebSocket(stream, start, body, cfg)
+		started, wsSent, err := s.forwardWebSocket(stream, start, body, cfg, instructionCache)
 		switch {
 		case err == nil:
 			return nil
@@ -198,12 +205,12 @@ func (s *Server) Forward(stream pluginv1.TransportPlugin_ForwardServer) error {
 			// 响应已开始（Start 帧已发出），无法回退
 			return sendForwardError(stream, "PLUGIN_WS_STREAM", publicError(err), true)
 		case cfg.HTTPFallbackBeforeFirstEvent:
-			return s.forwardHTTP(stream, start, body, cfg, wsSent) // 首事件前失败 → 透明回退 HTTP
+			return s.forwardHTTP(stream, start, body, cfg, wsSent, instructionCache) // 首事件前失败 → 透明回退 HTTP
 		default:
 			return sendForwardError(stream, "PLUGIN_WS_PREFLIGHT", publicError(err), wsSent)
 		}
 	}
-	return s.forwardHTTP(stream, start, body, cfg, false)
+	return s.forwardHTTP(stream, start, body, cfg, false, instructionCache)
 }
 
 // sendForwardError 发送错误帧并正常结束流（发送失败也返回 nil 终止）。
@@ -342,6 +349,7 @@ func (s *Server) forwardWebSocket(
 	start *pluginv1.ForwardRequestStart,
 	body []byte,
 	cfg pluginconfig.Config,
+	instructionCache *codexcache.Cache,
 ) (started bool, sent bool, err error) {
 
 	payload, prevID, err := prepareWebSocketPayload(body)
@@ -393,6 +401,22 @@ func (s *Server) forwardWebSocket(
 			lease.MarkBroken()
 		}
 	}()
+
+	// Cache identity is derived from the acquired connection, not a stale config.
+	var cachePending *codexcache.Pending
+	if !lease.Redirected() {
+		u, _ := url.Parse(start.GetUrl())
+		cacheHeader := headersFromProto(start.GetHeaders())
+		for k, v := range cfg.ExtraHeaders {
+			cacheHeader.Set(k, v)
+		}
+		rewritten, prepared := prepareCachedInstructions(instructionCache, start, body, cfg, cacheHeader, lease.ProxyIdentity(), u.Host)
+		if prepared != nil {
+			if updated, _, rewriteErr := prepareWebSocketPayload(rewritten); rewriteErr == nil {
+				payload, cachePending = updated, prepared
+			}
+		}
+	}
 
 	// 按连接钉定时区（或固定时区）保守改写本轮 response.create 负载。
 	if hasBodyTarget {
@@ -457,13 +481,20 @@ func (s *Server) forwardWebSocket(
 	// ---- 事件循环 ----
 	streamStart := time.Now()
 	var total int64
-	terminal, lastID, err := pumpWSEvents(stream, lease, cfg, doc, typ, respID, &pending, &total)
+	var observer *codexcache.Observer
+	if cachePending != nil {
+		observer = codexcache.NewObserver("text/event-stream", cachePending.Model())
+	}
+	terminal, lastID, err := pumpWSEvents(stream, lease, cfg, doc, typ, respID, &pending, &total, observer)
 	if terminal == "" {
 		return true, true, err
 	}
 	// 终态必须是消息内最后一个文档；仍有尾随文档的连接不可复用
 	//（对齐宿主原生转发器对终态后尾随内容的处理）。
 	if terminalReusable(terminal) && len(pending) == 0 {
+		if observer != nil && err == nil {
+			instructionCache.Complete(cachePending, observer.CompletedID())
+		}
 		lease.Release(strings.TrimSpace(lastID))
 	} else {
 		lease.MarkBroken()
@@ -484,9 +515,13 @@ func pumpWSEvents(
 	typ, respID string,
 	pending *[][]byte,
 	total *int64,
+	observers ...*codexcache.Observer,
 ) (terminal string, lastID string, err error) {
 	lastID = respID
 	for {
+		for _, observer := range observers {
+			observeWSDocument(observer, doc)
+		}
 		if err := sendSSEEvent(stream, doc, total); err != nil {
 			return "", lastID, err
 		}
@@ -556,6 +591,7 @@ func (s *Server) forwardHTTP(
 	body []byte,
 	cfg pluginconfig.Config,
 	priorSent bool,
+	instructionCache *codexcache.Cache,
 ) error {
 	ctx := stream.Context()
 	req, err := buildHTTPRequest(ctx, start, body, cfg)
@@ -572,21 +608,21 @@ func (s *Server) forwardHTTP(
 			if hasBody {
 				if rewritten, changed := timezone.RewriteBody(body, tz); changed {
 					body = rewritten
-					req.Body = io.NopCloser(bytes.NewReader(body))
-					req.GetBody = func() (io.ReadCloser, error) {
-						return io.NopCloser(bytes.NewReader(body)), nil
-					}
-					req.ContentLength = int64(len(body))
-					req.Header.Del("Content-Length")
+					replaceRequestBody(req, body)
 				}
 			}
 		}
 	}
-	client, release, _, err := s.tp.Acquire(start.GetAccountId(), start.GetAccountConcurrency(), start.GetProxyUrl())
+	client, release, _, proxyIdentity, err := s.tp.AcquireWithIdentity(start.GetAccountId(), start.GetAccountConcurrency(), start.GetProxyUrl())
 	if err != nil {
 		return sendForwardError(stream, "PLUGIN_PROXY", publicError(err), priorSent)
 	}
 	defer release()
+	rewritten, cachePending := prepareCachedInstructions(instructionCache, start, body, cfg, req.Header, proxyIdentity, req.Host)
+	if cachePending != nil {
+		body = rewritten
+		replaceRequestBody(req, body)
+	}
 
 	reqStart := time.Now()
 	resp, wrote, err := doHTTPAttempt(client, req)
@@ -604,6 +640,12 @@ func (s *Server) forwardHTTP(
 		return sendForwardError(stream, "PLUGIN_EMPTY_RESPONSE", "上游未返回响应", true)
 	}
 	defer resp.Body.Close()
+	var observer *codexcache.Observer
+	if cachePending != nil && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" &&
+		resp.Request != nil && resp.Request.Response == nil && resp.Request.Method == http.MethodPost &&
+		resp.Request.URL.String() == req.URL.String() && resp.Request.Host == req.Host {
+		observer = codexcache.NewObserver(resp.Header.Get("Content-Type"), cachePending.Model())
+	}
 	if err := stream.Send(&pluginv1.ForwardResponse{
 		Frame: &pluginv1.ForwardResponse_Start{Start: responseStart(resp)},
 	}); err != nil {
@@ -614,6 +656,9 @@ func (s *Server) forwardHTTP(
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
+			if observer != nil {
+				observer.Write(buf[:n])
+			}
 			chunk := append([]byte(nil), buf[:n]...)
 			if err := stream.Send(&pluginv1.ForwardResponse{
 				Frame: &pluginv1.ForwardResponse_BodyChunk{BodyChunk: chunk},
@@ -628,6 +673,9 @@ func (s *Server) forwardHTTP(
 			}
 			return sendForwardError(stream, "PLUGIN_RESPONSE_READ", publicError(err), true)
 		}
+	}
+	if observer != nil {
+		instructionCache.Complete(cachePending, observer.CompletedID())
 	}
 	return sendEnd(stream, total, reqStart)
 }

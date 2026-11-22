@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="drawio" version="26.0.0">
+  <diagram id="gpt62-plugin-cache-plan" name="插件缓存修复方案">
+    <mxGraphModel dx="1280" dy="1050" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1280" pageHeight="1050" background="#ffffff" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="plan-title" value="GPT-6.2：插件怎样修提示词缓存？" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontFamily=PingFang SC;fontSize=34;fontStyle=1;fontColor=#17202a;" vertex="1" parent="1">
+          <mxGeometry x="40" y="30" width="1200" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="plan-subtitle" value="方案示意 · 尚未实现｜变的是提示词的位置，不是 WS 连接方式" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontFamily=PingFang SC;fontSize=20;fontColor=#555555;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1200" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="before-lane" value="修复前：固定指令每轮按未缓存计费" style="swimlane;html=1;whiteSpace=wrap;startSize=60;horizontal=1;container=1;collapsible=0;pointerEvents=0;rounded=1;arcSize=10;fillColor=#f8cecc;swimlaneFillColor=#ffffff;strokeColor=#b85450;strokeWidth=2;fontFamily=PingFang SC;fontSize=24;fontStyle=1;fontColor=#692d29;" vertex="1" parent="1">
+          <mxGeometry x="40" y="160" width="580" height="660" as="geometry" />
+        </mxCell>
+        <mxCell id="after-lane" value="拟修复：让固定指令可以参与缓存" style="swimlane;html=1;whiteSpace=wrap;startSize=60;horizontal=1;container=1;collapsible=0;pointerEvents=0;rounded=1;arcSize=10;fillColor=#d5e8d4;swimlaneFillColor=#ffffff;strokeColor=#82b366;strokeWidth=2;fontFamily=PingFang SC;fontSize=24;fontStyle=1;fontColor=#294c29;" vertex="1" parent="1">
+          <mxGeometry x="660" y="160" width="580" height="660" as="geometry" />
+        </mxCell>
+        <mxCell id="before-host" value="宿主生成请求&#xa;默认提示词写入顶层 instructions" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#888888;strokeWidth=1.5;fontFamily=PingFang SC;fontSize=22;fontColor=#242424;spacing=15;" vertex="1" parent="before-lane">
+          <mxGeometry x="30" y="100" width="520" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="before-plugin" value="插件直接转发&#xa;&#xa;固定指令仍在 instructions&#xa;WS / HTTP 都不改变它的位置" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#888888;strokeWidth=1.5;fontFamily=PingFang SC;fontSize=22;fontColor=#242424;spacing=15;" vertex="1" parent="before-lane">
+          <mxGeometry x="30" y="260" width="520" height="150" as="geometry" />
+        </mxCell>
+        <mxCell id="before-model" value="GPT-6.2&#xa;固定指令每轮按未缓存输入计费&#xa;即使其他内容命中缓存也一样" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;strokeWidth=2;fontFamily=PingFang SC;fontSize=22;fontColor=#692d29;spacing=15;" vertex="1" parent="before-lane">
+          <mxGeometry x="30" y="470" width="520" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="after-host" value="宿主照旧生成请求&#xa;不改宿主，在插件出站前处理" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#888888;strokeWidth=1.5;fontFamily=PingFang SC;fontSize=22;fontColor=#242424;spacing=15;" vertex="1" parent="after-lane">
+          <mxGeometry x="30" y="100" width="520" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="after-plugin" value="插件新增：安全调整指令位置&#xa;&#xa;已确认固定指令 → input 开头的 developer&#xa;本轮临时指令 → 仍留在 instructions" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;strokeWidth=2;fontFamily=PingFang SC;fontSize=21;fontColor=#294c29;spacing=15;" vertex="1" parent="after-lane">
+          <mxGeometry x="30" y="260" width="520" height="150" as="geometry" />
+        </mxCell>
+        <mxCell id="after-model" value="GPT-6.2&#xa;固定指令成为可缓存前缀&#xa;后续命中时，享受缓存输入费率" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;strokeWidth=2;fontFamily=PingFang SC;fontSize=22;fontColor=#294c29;spacing=15;" vertex="1" parent="after-lane">
+          <mxGeometry x="30" y="470" width="520" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="before-host-plugin" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;endSize=10;strokeColor=#777777;strokeWidth=2;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="before-lane" source="before-host" target="before-plugin">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="before-plugin-model" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;endSize=10;strokeColor=#777777;strokeWidth=2;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="before-lane" source="before-plugin" target="before-model">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="after-host-plugin" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;endSize=10;strokeColor=#777777;strokeWidth=2;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="after-lane" source="after-host" target="after-plugin">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="after-plugin-model" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endFill=1;endSize=10;strokeColor=#777777;strokeWidth=2;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="after-lane" source="after-plugin" target="after-model">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="safety-caption" value="安全边界：只处理已确认的固定指令；未知内容不动；多轮不能重复追加。" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontFamily=PingFang SC;fontSize=22;fontStyle=1;fontColor=#242424;" vertex="1" parent="1">
+          <mxGeometry x="40" y="850" width="1200" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="benefit-caption" value="预期影响：命中后可能更省、更快；总 input_tokens 不一定减少，也不保证每轮命中。" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontFamily=PingFang SC;fontSize=21;fontColor=#444444;" vertex="1" parent="1">
+          <mxGeometry x="40" y="910" width="1200" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="scope-caption" value="范围：实际经过插件的普通 GPT-6.2 请求｜HTTP / WS 共用改写｜compact 等特殊请求先排除｜未做真实计费验证" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontFamily=PingFang SC;fontSize=17;fontColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="40" y="980" width="1200" height="40" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

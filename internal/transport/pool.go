@@ -7,11 +7,13 @@
 //     net/http.(*Client).do 双重确认；
 //   - map 键 FormatInt(accountID)+"|"+resolvedProxy（"|" 常量 @0x1005c5e10）；
 //   - LRU 驱逐经 sort.Slice 按 lastUsed 排序取最旧空闲者。
+//
 // 证据见 docs/transport-analysis.md。
 package transport
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -46,10 +48,11 @@ type state struct {
 
 // entry 是一个分桶的传输实例（32 字节）。
 type entry struct {
-	client   *http.Client  // +0x00 &http.Client{Transport: tr}（48B 包装对象）
-	tr       *http.Transport // +0x08 驱逐/关闭时对它调 CloseIdleConnections
-	lastUsed atomic.Int64  // +0x10 time.Now().UnixNano()（release-store 写入）
-	refs     atomic.Int64  // +0x18 在用计数；0 = 空闲可回收
+	client        *http.Client      // +0x00 &http.Client{Transport: tr}（48B 包装对象）
+	tr            *http.Transport   // +0x08 驱逐/关闭时对它调 CloseIdleConnections
+	lastUsed      atomic.Int64      // +0x10 time.Now().UnixNano()（release-store 写入）
+	refs          atomic.Int64      // +0x18 在用计数；0 = 空闲可回收
+	proxyIdentity [sha256.Size]byte // 建立 transport 时的真实代理摘要
 }
 
 // newState 构造 state（在 New/Apply 中被内联）。
@@ -90,13 +93,24 @@ func (p *Pool) Config() pluginconfig.Config {
 // proxyKey（脱敏代理 URL 或 "direct"，wsbridge 连接身份指纹的分桶输入）、错误。
 // maxConnsHint > 0 时每主机连接上限取 max(基线, hint*4)。
 func (p *Pool) Acquire(accountID int64, maxConnsHint int32, proxyURL string) (*http.Client, func(), string, error) {
+	client, release, key, _, err := p.AcquireWithIdentity(accountID, maxConnsHint, proxyURL)
+	return client, release, key, err
+}
+
+// AcquireWithIdentity returns a fixed-size digest of the actual proxy selected
+// from the same immutable state as the client. It never exposes proxy secrets.
+func (p *Pool) AcquireWithIdentity(accountID int64, maxConnsHint int32, proxyURL string) (*http.Client, func(), string, [sha256.Size]byte, error) {
 	s := p.ptr.Load()
 	if s == nil {
-		return nil, nil, "", errors.New("传输池尚未初始化")
+		return nil, nil, "", [sha256.Size]byte{}, errors.New("传输池尚未初始化")
 	}
 	resolved, sanitized, err := s.cfg.ResolveProxy(proxyURL)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", [sha256.Size]byte{}, err
+	}
+	identity := sha256.Sum256([]byte("direct"))
+	if resolved != nil {
+		identity = sha256.Sum256([]byte(resolved.String()))
 	}
 	key := strconv.FormatInt(accountID, 10) + "|" + sanitized
 
@@ -106,25 +120,25 @@ func (p *Pool) Acquire(accountID int64, maxConnsHint int32, proxyURL string) (*h
 		e.lastUsed.Store(now)
 		e.refs.Add(1)
 		s.mu.Unlock()
-		return e.client, releaseOnce(e), sanitized, nil
+		return e.client, releaseOnce(e), sanitized, e.proxyIdentity, nil
 	}
 	if len(s.transports) >= s.cfg.MaxCachedTransports {
 		if !s.evictOldestIdleLocked() {
 			s.mu.Unlock()
-			return nil, nil, "", errors.New("连接池缓存已满且当前没有可回收连接")
+			return nil, nil, "", [sha256.Size]byte{}, errors.New("连接池缓存已满且当前没有可回收连接")
 		}
 	}
 	tr, err := buildTransport(resolved, maxConnsHint, s.cfg)
 	if err != nil {
 		s.mu.Unlock()
-		return nil, nil, "", err
+		return nil, nil, "", [sha256.Size]byte{}, err
 	}
-	e := &entry{client: &http.Client{Transport: tr}, tr: tr}
+	e := &entry{client: &http.Client{Transport: tr}, tr: tr, proxyIdentity: identity}
 	s.transports[key] = e
 	e.lastUsed.Store(now)
 	e.refs.Add(1)
 	s.mu.Unlock()
-	return e.client, releaseOnce(e), sanitized, nil
+	return e.client, releaseOnce(e), sanitized, e.proxyIdentity, nil
 }
 
 // releaseOnce 生成幂等的引用释放闭包（Acquire.func1/.func1.1 @0x100519700）。

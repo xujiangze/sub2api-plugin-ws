@@ -522,10 +522,10 @@ func TestTestConfigTimezoneFeedback(t *testing.T) {
 		t.Fatalf("fixed 模式 TestConfig 异常: %+v err=%v", r4, err)
 	}
 
-	// GetInfo 返回新版本号 0.4.0。
+	// GetInfo 返回当前版本号 0.4.1。
 	info, err := s.GetInfo(context.Background(), &pluginv1.GetInfoRequest{})
-	if err != nil || info.GetPluginVersion() != "0.4.0" {
-		t.Fatalf("GetInfo 版本期望 0.4.0，得到 %+v err=%v", info, err)
+	if err != nil || info.GetPluginVersion() != "0.4.1" {
+		t.Fatalf("GetInfo 版本期望 0.4.1，得到 %+v err=%v", info, err)
 	}
 }
 

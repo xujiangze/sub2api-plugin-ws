@@ -31,7 +31,7 @@ const (
 	negativeCacheTTL      = 15 * time.Second
 	maxCacheEntries       = 512
 	maxProbeResponseBytes = 1 << 20 // 1 MiB
-	probeUserAgent        = "sub2api-plugin-ws/0.4.0"
+	probeUserAgent        = "sub2api-plugin-ws/0.4.1"
 )
 
 type cacheEntry struct {

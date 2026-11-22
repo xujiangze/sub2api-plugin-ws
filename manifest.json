@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "local.sub2api.openai-ws-sse-accelerator",
   "name": "Sub2API OpenAI OAuth WS + SSE 加速器",
-  "version": "0.4.0",
-  "description": "将 OpenAI OAuth 流式 Responses 请求转换为上游 WebSocket v2，并将 SSE 前置元数据事件立即透传；API Key 流程不受影响。v0.4.0：取消 HTTP/2 激进主动 PING 根治 http2: client connection lost，配置页暴露 HTTP/2 开关并对齐 SOCKS5 拨号超时；HTTP/WS 传输错误经 httptrace 精准判定 RequestSent 并在发包前自动清理闲置连接重拨一次；新增插件侧「请求时区绑定」（默认按实际出口 IP 自动识别，支持固定 463 项 IANA 时区与自定义探测源，WS 建连钉定并同时覆盖 HTTP/WS）。保留 v0.3.8 默认值与排除名单、v0.3.7 平滑退役与 v0.3.5 多子代理隔离。",
+  "version": "0.4.1",
+  "description": "将 OpenAI OAuth 流式 Responses 请求转换为上游 WebSocket v2，并将 SSE 前置元数据事件立即透传；API Key 流程不受影响。v0.4.1：新增默认关闭的「GPT-6.2 指令缓存」开关（gpt62_cache_default_instructions），仅对最终模型名精确为 gpt-6.2-sol 或 gpt-6.2-astra 的普通 Responses HTTP/WS/回退请求，将已知默认提示词全文移入首条 developer input 并保留多轮已确认响应链去重，不改宿主、不动其他模型与自定义/混合指令。保留 v0.4.0 请求时区绑定、取消 H2 主动 PING 与精准 RequestSent，及 v0.3.x 平滑退役与多子代理隔离。",
   "author": "Sub2API",
   "requires": {
     "plugin_protocol": 1,

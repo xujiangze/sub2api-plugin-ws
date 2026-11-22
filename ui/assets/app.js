@@ -39,6 +39,7 @@
     data.websocket_enabled = form.websocket_enabled.checked;
     data.http_fallback_before_first_event = form.http_fallback_before_first_event.checked;
     data.enable_http2 = form.enable_http2.checked;
+    data.gpt62_cache_default_instructions = form.gpt62_cache_default_instructions.checked;
     for (const key of numeric) data[key] = Number(data[key]);
     data.websocket_accounts = parseAccountIDs(form.websocket_accounts.value);
     data.request_timezone_probe_urls = parseProbeURLs(form.request_timezone_probe_urls.value);

@@ -54,9 +54,11 @@ type conn struct {
 	removed   bool      // +0x21 幂等摘除标志
 	idleSince time.Time // +0x28 归还时间（过期判定与 LRU 裁剪依据）
 
-	stickyKeys map[string]struct{} // +0x40 反向索引：本连接承接的粘性 key
-	baseKey    string
-	scope      RequestScope
+	stickyKeys    map[string]struct{} // +0x40 反向索引：本连接承接的粘性 key
+	baseKey       string
+	scope         RequestScope
+	proxyIdentity [sha256.Size]byte
+	redirected    bool
 
 	tzMu sync.Mutex
 	tz   string // 连接钉定时区（ADR-0002：建连或首帧补探确定后贯穿本连接生命周期）
@@ -173,7 +175,7 @@ func (p *Pool) AcquireWithBeforeDial(ctx context.Context, rawURL string, header 
 	if p == nil || p.transport == nil {
 		return nil, nil, errors.New("WebSocket 连接池未初始化")
 	}
-	httpClient, releaseTransport, proxyKey, err := p.transport.Acquire(accountID, concurrency, proxyURL)
+	httpClient, releaseTransport, proxyKey, proxyIdentity, err := p.transport.AcquireWithIdentity(accountID, concurrency, proxyURL)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -241,15 +243,17 @@ func (p *Pool) AcquireWithBeforeDial(ctx context.Context, rawURL string, header 
 	}
 
 	c := &conn{
-		ws:         wsConn,
-		key:        key,
-		acct:       accountID,
-		inUse:      true,
-		idleSince:  time.Now(),
-		stickyKeys: make(map[string]struct{}),
-		baseKey:    baseKey,
-		scope:      requestScope,
-		tz:         pinnedTZ,
+		ws:            wsConn,
+		key:           key,
+		acct:          accountID,
+		inUse:         true,
+		idleSince:     time.Now(),
+		stickyKeys:    make(map[string]struct{}),
+		baseKey:       baseKey,
+		scope:         requestScope,
+		tz:            pinnedTZ,
+		proxyIdentity: proxyIdentity,
+		redirected:    resp == nil || resp.Request == nil || resp.Request.Response != nil,
 	}
 	p.mu.Lock()
 	p.all[c] = struct{}{}
@@ -411,6 +415,19 @@ func (l *Lease) MarkBroken() {
 	l.once.Do(func() {
 		l.pool.release(l.c, "", true)
 	})
+}
+
+// ProxyIdentity belongs to the actual transport that created this connection.
+func (l *Lease) ProxyIdentity() [sha256.Size]byte {
+	if l == nil || l.c == nil {
+		return [sha256.Size]byte{}
+	}
+	return l.c.proxyIdentity
+}
+
+// Redirected connections cannot prove a response chain at the original URL.
+func (l *Lease) Redirected() bool {
+	return l == nil || l.c == nil || l.c.redirected
 }
 
 // Timezone 返回本连接已钉定的时区；未钉定时返回空串。
