@@ -14,20 +14,21 @@ const observerLimit = 1 << 20
 // is owned by one reader; callers must only ask for CompletedID after a clean
 // HTTP EOF. It cannot infer transport errors from the bytes alone.
 type Observer struct {
-	jsonBody      bool
-	sse           bool
-	invalid       bool
-	body          []byte
-	line          []byte
-	data          []byte
-	eventType     string
-	eventSize     int
-	hasData       bool
-	skipLF        bool
-	done          bool
-	id            string
-	expectedModel string
-	knownID       string
+	jsonBody        bool
+	sse             bool
+	invalid         bool
+	body            []byte
+	line            []byte
+	data            []byte
+	eventType       string
+	eventSize       int
+	hasData         bool
+	skipLF          bool
+	done            bool
+	id              string
+	expectedModel   string
+	knownID         string
+	allowCompaction bool
 }
 
 // NewObserver enables observation only for supported, well-formed media types.
@@ -42,6 +43,15 @@ func NewObserver(contentType string, expectedModel ...string) *Observer {
 	if len(expectedModel) == 1 {
 		o.expectedModel = expectedModel[0]
 	}
+	return o
+}
+
+// NewResponseObserver records successful response identity for egress routing,
+// including completed compaction. Do not use it as instruction-cache proof:
+// NewObserver deliberately rejects compaction because it can replace that state.
+func NewResponseObserver(contentType string) *Observer {
+	o := NewObserver(contentType)
+	o.allowCompaction = true
 	return o
 }
 
@@ -189,7 +199,7 @@ func (o *Observer) finishEvent() {
 		}
 	}
 	if observerCompletedType(eventType) {
-		id := CompletedEventID(o.data, o.expectedModel)
+		id := completedEventID(o.data, o.expectedModel, o.allowCompaction)
 		if o.id != "" || id == "" || (o.knownID != "" && o.knownID != id) {
 			o.abandon()
 			return
@@ -227,7 +237,7 @@ func (o *Observer) CompletedID() string {
 	if !o.jsonBody || !unambiguousJSON(o.body) {
 		return ""
 	}
-	return observerResponseID(o.body, o.expectedModel)
+	return observerResponseID(o.body, o.expectedModel, o.allowCompaction)
 }
 
 // CompletedEventID returns an ID only for an explicitly successful terminal
@@ -235,7 +245,18 @@ func (o *Observer) CompletedID() string {
 // optional expected model rejects a different nonempty response model, while
 // missing or empty response models remain compatible. Supply at most one.
 func CompletedEventID(doc []byte, expectedModel ...string) string {
-	if len(expectedModel) > 1 || len(doc) > observerLimit || !unambiguousJSON(doc) {
+	if len(expectedModel) > 1 {
+		return ""
+	}
+	model := ""
+	if len(expectedModel) == 1 {
+		model = expectedModel[0]
+	}
+	return completedEventID(doc, model, false)
+}
+
+func completedEventID(doc []byte, expectedModel string, allowCompaction bool) string {
+	if len(doc) > observerLimit || !unambiguousJSON(doc) {
 		return ""
 	}
 	event, ok := observerObject(doc)
@@ -243,11 +264,7 @@ func CompletedEventID(doc []byte, expectedModel ...string) string {
 	if !ok || !observerCompletedType(eventType) || observerNonNull(event["error"]) {
 		return ""
 	}
-	model := ""
-	if len(expectedModel) == 1 {
-		model = expectedModel[0]
-	}
-	return observerResponseID(event["response"], model)
+	return observerResponseID(event["response"], expectedModel, allowCompaction)
 }
 
 func observerCompletedType(eventType string) bool {
@@ -276,7 +293,7 @@ func observerObject(doc []byte) (map[string]json.RawMessage, bool) {
 	return fields, true
 }
 
-func observerResponseID(doc []byte, expectedModel string) string {
+func observerResponseID(doc []byte, expectedModel string, allowCompaction bool) string {
 	response, ok := observerObject(doc)
 	id, idOK := jsonString(response["id"])
 	status, _ := jsonString(response["status"])
@@ -308,7 +325,7 @@ func observerResponseID(doc []byte, expectedModel string) string {
 				return ""
 			}
 			if raw, exists := fields["type"]; exists {
-				if kind, ok := jsonString(raw); !ok || kind == "compaction" {
+				if kind, ok := jsonString(raw); !ok || (kind == "compaction" && !allowCompaction) {
 					return ""
 				}
 			}

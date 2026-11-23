@@ -4,6 +4,47 @@
 `yescode-openai-oauth-transport-v1`）的**反汇编逆向还原**，目标是尽可能重建可读、
 可编译、行为等价的源码。
 
+## v0.4.2：Plus 专属代理池与 session 出口绑定
+
+**完全在插件内实现，不改宿主，默认不启用。** 配置页新增「Plus 代理池」：先创建包含若干代理 URL 的池，再为宿主中的账号 ID 选择一个池。账号不能同时绑定多个池；不配置账号映射就保持 v0.4.1 的代理行为。当前宿主未提供配置页账号/代理目录接口，因此按宿主账号 ID 和代理 URL 配置，不修改宿主账号设置。
+
+```json
+{
+  "plus_proxy_pools": [
+    {
+      "id": "plus-us",
+      "name": "Plus 美国出口",
+      "proxy_urls": [
+        "http://user:password@proxy-a.example:8080",
+        "socks5h://user:password@proxy-b.example:1080"
+      ]
+    }
+  ],
+  "plus_proxy_accounts": [
+    {"account_id": 42, "pool_id": "plus-us"}
+  ]
+}
+```
+
+### 生效条件与代理优先级
+
+- 仅 OpenAI OAuth 账号，且**本次宿主出站 Bearer JWT** 的 `https://api.openai.com/auth.chatgpt_plan_type` 精确为 `plus` 时生效。若提供 `Chatgpt-Account-Id`，还须与 token 中的 `chatgpt_account_id` 一致。每次请求重新判断，不按账号永久缓存套餐。
+- Pro、Team、Business、Enterprise、Free、未知套餐、过期/格式错误/不带套餐的 token、PAT 等不使用代理池。账号映射或 `extra_headers` 不能单独把这些账号标成 Plus。
+- 满足条件并配置映射的 Plus 请求使用所选池，优先于全局 `proxy_mode`（包括 `fixed`/`disabled`）及宿主账号代理；其他请求继续使用原代理策略。WS 范围开关只决定 WS 或 HTTP，不改变 Plus 池的适用条件。
+- 套餐识别信任宿主交付的 token 声明快照，不执行额外在线套餐查询或 JWT 签名验证；不应将此选路判断当作鉴权或实时计费套餐证明。上游仍负责验证 OAuth token。
+
+### 最小负载与绑定语义
+
+1. 新 session 在池内选择**本插件当前进行中请求数最少**的节点；并列时优先绑定 session 更少的节点，再轮转打散。相同完整代理 URL 在不同池/账号间共享计数，不是外部代理服务的全局负载监控。
+2. 优先使用 header/body 中的稳定 thread 标识区分父/子会话；没有 thread 时使用 session/conversation 标识，再回退到 `prompt_cache_key`。忽略 request/turn ID 和时间戳，不能提供稳定标识的请求按独立会话处理。
+3. 同一账号、同一 session 固定出口，不随节点负载变化迁移。已确认完成的 `previous_response_id` 可找回原绑定。未识别的历史响应链不贸然切入池，保留原代理路径。
+4. WS、HTTP 直转、首事件前 HTTP 回退及发包前重试共用同一次出口选择；请求结束、取消或失败均释放活跃计数。代理凭据和内部 session 身份参与连接隔离，也隔离 GPT-6.2 响应链缓存；不会把内部标识作为额外请求头发给上游。
+5. 移除已绑定节点、修改其 URL/凭据或将账号改绑到其他池，不会把原 session 静默移到另一个出口：后续请求以 `PLUGIN_PLUS_PROXY_POOL`、`RequestSent=false` 失败；已在执行的请求继续完成。请先结束旧会话再修改，或开启新会话。禁用映射后恢复原代理策略。
+
+绑定保存在**插件进程内存**，默认空闲 24 小时到期，上限 65,536 个；未到期/活跃绑定不会为新会话被驱逐，容量不足时显式失败。响应 ID 索引也有界，过旧/被淘汰的链无法据此恢复出口。重启、多实例、宿主 `full` 指纹收敛抹去原会话标识等情况无法保证跨进程/不可见会话的粘性。需要稳定物理 IP 时应选固定或服务商 sticky 代理：同一代理 URL 背后自行轮换 IP 的行为不受插件控制。
+
+配置支持 HTTP、HTTPS、SOCKS5、SOCKS5H；最多 32 个池、每池 128 个节点、总计 1,024 个节点与 1,024 条账号映射。代理 URL 含敏感凭据，请仅在受信任的管理员配置中填写，不在公开日志中粘贴配置。页面「测试」测试的是**已保存配置**，不代表已逐节点探测或验证真实 OpenAI 可用性。
+
 ## v0.4.1：GPT-6.2 默认指令缓存兼容（默认关闭）
 
 配置页新增 `gpt62_cache_default_instructions`：仅对最终出站模型名**精确为**

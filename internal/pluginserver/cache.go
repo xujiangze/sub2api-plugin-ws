@@ -16,7 +16,7 @@ import (
 	pluginv1 "github.com/Wei-Shaw/sub2api/plugins/openai-ws-sse-accelerator/pkg/pluginapi/v1"
 )
 
-func prepareCachedInstructions(cache *codexcache.Cache, start *pluginv1.ForwardRequestStart, body []byte, cfg pluginconfig.Config, header http.Header, proxyIdentity [sha256.Size]byte, effectiveHost string) ([]byte, *codexcache.Pending) {
+func prepareCachedInstructions(cache *codexcache.Cache, start *pluginv1.ForwardRequestStart, body []byte, cfg pluginconfig.Config, header http.Header, proxyIdentity [sha256.Size]byte, effectiveHost string, sessionKeys ...string) ([]byte, *codexcache.Pending) {
 	if !cfg.GPT62CacheDefaultInstructions || cache == nil || start == nil || !start.GetHasBody() ||
 		start.GetPlatform() != "openai" || start.GetAccountType() != "oauth" || start.GetMethod() != http.MethodPost ||
 		!isJSONContentType(header.Get("Content-Type")) {
@@ -37,6 +37,10 @@ func prepareCachedInstructions(cache *codexcache.Cache, start *pluginv1.ForwardR
 
 	// Keep the same identity across HTTP, WS, and fallback; never include turn IDs.
 	scope := sha256.New()
+	if len(sessionKeys) != 0 && sessionKeys[0] != "" {
+		writeIdentityField(scope, "plus-pool-session")
+		writeIdentityField(scope, sessionKeys[0])
+	}
 	for _, name := range []string{"Session-Id", "Conversation-Id", "Session_id", "Conversation_id", "Thread-Id", "X-Codex-Installation-Id", "X-Codex-Window-Id", "X-Codex-Routing-Hint"} {
 		writeIdentityHeader(scope, header, name)
 	}

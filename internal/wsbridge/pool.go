@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -54,24 +55,34 @@ type conn struct {
 	removed   bool      // +0x21 幂等摘除标志
 	idleSince time.Time // +0x28 归还时间（过期判定与 LRU 裁剪依据）
 
-	stickyKeys    map[string]struct{} // +0x40 反向索引：本连接承接的粘性 key
-	baseKey       string
-	scope         RequestScope
-	proxyIdentity [sha256.Size]byte
-	redirected    bool
+	stickyKeys      map[string]struct{} // +0x40 反向索引：本连接承接的粘性 key
+	stickyPartition string              // empty for legacy; opaque route/session key otherwise
+	baseKey         string
+	scope           RequestScope
+	proxyIdentity   [sha256.Size]byte
+	redirected      bool
 
 	tzMu sync.Mutex
 	tz   string // 连接钉定时区（ADR-0002：建连或首帧补探确定后贯穿本连接生命周期）
 }
 
+// pendingDial is a request-local generation marker, guarded by Pool.mu. Once
+// retired it stays retired, including across disable/re-enable configuration ABA.
+// Only in-flight explicit dials are retained in Pool.dialing.
+type pendingDial struct {
+	acct    int64
+	retired bool
+}
+
 // Pool 是按连接身份指纹分桶的 WebSocket 连接池。
 type Pool struct {
-	mu        sync.Mutex          // +0x00
-	cfg       pluginconfig.Config // +0x08 .. +0xaf（内嵌 168 字节值拷贝）
-	transport *transport.Pool     // +0xb0 出站 HTTP 传输池（WS 拨号复用其代理）
-	idle      map[string][]*conn  // +0xb8 connectionKey → 空闲连接（尾部为最近归还）
-	sticky    map[string]*conn    // +0xc0 stickyKey → 连接（会话亲和）
-	all       map[*conn]struct{}  // +0xc8 全量簿记（过期清理遍历用）
+	mu        sync.Mutex                // +0x00
+	cfg       pluginconfig.Config       // +0x08 .. +0xaf（内嵌 168 字节值拷贝）
+	transport *transport.Pool           // +0xb0 出站 HTTP 传输池（WS 拨号复用其代理）
+	idle      map[string][]*conn        // +0xb8 connectionKey → 空闲连接（尾部为最近归还）
+	sticky    map[string]*conn          // +0xc0 stickyKey → 连接（会话亲和）
+	all       map[*conn]struct{}        // +0xc8 全量簿记（过期清理遍历用）
+	dialing   map[*pendingDial]struct{} // explicit dials awaiting registration
 }
 
 // Lease 是一次连接租用。Release 与 MarkBroken 共用 once，先到者生效。
@@ -89,6 +100,7 @@ func New(cfg pluginconfig.Config, tp *transport.Pool) *Pool {
 		idle:      make(map[string][]*conn),
 		sticky:    make(map[string]*conn),
 		all:       make(map[*conn]struct{}),
+		dialing:   make(map[*pendingDial]struct{}),
 	}
 }
 
@@ -109,10 +121,16 @@ func (p *Pool) config() pluginconfig.Config {
 func (p *Pool) Apply(cfg pluginconfig.Config) {
 	p.mu.Lock()
 	retireAll := !cfg.WebSocketEnabled || dialSettingsChanged(p.cfg, cfg)
+	retireRoutes := routeConfigIdentity(p.cfg) != routeConfigIdentity(cfg)
+	for dial := range p.dialing {
+		if retireAll || retireRoutes || !cfg.WSAccountAllowed(dial.acct) {
+			dial.retired = true
+		}
+	}
 	p.cfg = cfg
 	var idle []*conn
 	for c := range p.all {
-		if !retireAll && cfg.WSAccountAllowed(c.acct) {
+		if !retireAll && cfg.WSAccountAllowed(c.acct) && !(retireRoutes && c.stickyPartition != "") {
 			continue
 		}
 		p.removeLocked(c)
@@ -124,6 +142,7 @@ func (p *Pool) Apply(cfg pluginconfig.Config) {
 		p.pruneKeyLocked(key)
 	}
 	p.cleanupExpiredLocked(time.Now())
+	p.pruneRoutesLocked()
 	p.mu.Unlock()
 	for _, c := range idle {
 		go closeConn(c.ws)
@@ -180,17 +199,52 @@ func (p *Pool) AcquireWithBeforeDial(ctx context.Context, rawURL string, header 
 		return nil, nil, err
 	}
 	defer releaseTransport()
+	return p.acquire(ctx, rawURL, header, accountID, prevResponseID, requestScope, beforeDial,
+		httpClient, proxyKey, proxyIdentity, nil)
+}
 
+// AcquireRoute is the explicit, request-local counterpart of AcquireWithBeforeDial.
+// It uses cfg for transport tuning and dialing and route for proxy/session
+// selection, regardless of pool-global proxy mode. Keep both snapshots for HTTP
+// fallback and capture route.ProxyURL() in beforeDial for actual-egress probes.
+func (p *Pool) AcquireRoute(ctx context.Context, rawURL string, header http.Header,
+	accountID int64, concurrency int32, prevResponseID string, requestScope RequestScope,
+	beforeDial BeforeDialFunc, cfg pluginconfig.Config, route transport.Route) (*Lease, http.Header, error) {
+	if p == nil || p.transport == nil {
+		return nil, nil, errors.New("WebSocket 连接池未初始化")
+	}
+	httpClient, releaseTransport, proxyKey, proxyIdentity, err := p.transport.AcquireRoute(accountID, concurrency, cfg, route)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer releaseTransport()
+	return p.acquire(ctx, rawURL, header, accountID, prevResponseID, requestScope, beforeDial,
+		httpClient, proxyKey, proxyIdentity, &cfg)
+}
+
+func (p *Pool) acquire(ctx context.Context, rawURL string, header http.Header,
+	accountID int64, prevResponseID string, requestScope RequestScope, beforeDial BeforeDialFunc,
+	httpClient *http.Client, proxyKey string, proxyIdentity [sha256.Size]byte,
+	requestConfig *pluginconfig.Config) (*Lease, http.Header, error) {
+	var stickyPartition string
+	var requestConfigID [sha256.Size]byte
+	if requestConfig != nil {
+		requestConfigID = routeConfigIdentity(*requestConfig)
+		proxyKey += "|cfg:" + hex.EncodeToString(requestConfigID[:])
+		stickyPartition = proxyKey
+	}
 	requestScope = requestScope.withRoutingHint(header.Values("X-Codex-Routing-Hint"))
 	baseKey := connectionBaseKey(rawURL, proxyKey, accountID, header)
 	key := scopedConnectionKey(baseKey, requestScope)
 
 	p.mu.Lock()
+	retired := requestConfig != nil && (requestConfigID != routeConfigIdentity(p.cfg) ||
+		!p.cfg.WebSocketEnabled || !p.cfg.WSAccountAllowed(accountID))
 	p.cleanupExpiredLocked(time.Now())
 
 	// ---- 路径 1：会话粘性命中 ----
-	if prevResponseID != "" {
-		sk := stickyKey(accountID, prevResponseID)
+	if !retired && prevResponseID != "" {
+		sk := routeStickyKey(accountID, stickyPartition, prevResponseID)
 		if c, ok := p.sticky[sk]; ok &&
 			!c.inUse && !c.removed && c.baseKey == baseKey && requestScope.compatibleWith(c.scope) {
 			c.inUse = true
@@ -201,17 +255,34 @@ func (p *Pool) AcquireWithBeforeDial(ctx context.Context, rawURL string, header 
 	}
 
 	// ---- 路径 2：空闲复用（MRU）----
-	if idle := p.idle[key]; len(idle) > 0 {
+	if idle := p.idle[key]; !retired && len(idle) > 0 {
 		c := idle[len(idle)-1]
 		c.inUse = true
 		p.checkoutLocked(c)
 		p.mu.Unlock()
 		return &Lease{pool: p, c: c}, nil, nil
 	}
+	var dial *pendingDial
+	if requestConfig != nil {
+		dial = &pendingDial{acct: accountID, retired: retired}
+		p.dialing[dial] = struct{}{}
+	}
 	p.mu.Unlock()
+	if dial != nil {
+		defer func() {
+			p.mu.Lock()
+			delete(p.dialing, dial)
+			p.mu.Unlock()
+		}()
+	}
 
 	// ---- 路径 3：新拨号 ----
-	cfg := p.config()
+	var cfg pluginconfig.Config
+	if requestConfig != nil {
+		cfg = *requestConfig
+	} else {
+		cfg = p.config()
+	}
 	hdr := make(http.Header, len(header))
 	for k, vv := range header {
 		hdr[k] = append([]string(nil), vv...)
@@ -243,22 +314,55 @@ func (p *Pool) AcquireWithBeforeDial(ctx context.Context, rawURL string, header 
 	}
 
 	c := &conn{
-		ws:            wsConn,
-		key:           key,
-		acct:          accountID,
-		inUse:         true,
-		idleSince:     time.Now(),
-		stickyKeys:    make(map[string]struct{}),
-		baseKey:       baseKey,
-		scope:         requestScope,
-		tz:            pinnedTZ,
-		proxyIdentity: proxyIdentity,
-		redirected:    resp == nil || resp.Request == nil || resp.Request.Response != nil,
+		ws:              wsConn,
+		key:             key,
+		acct:            accountID,
+		inUse:           true,
+		idleSince:       time.Now(),
+		stickyKeys:      make(map[string]struct{}),
+		stickyPartition: stickyPartition,
+		baseKey:         baseKey,
+		scope:           requestScope,
+		tz:              pinnedTZ,
+		proxyIdentity:   proxyIdentity,
+		redirected:      resp == nil || resp.Request == nil || resp.Request.Response != nil,
 	}
 	p.mu.Lock()
-	p.all[c] = struct{}{}
+	if dial != nil && dial.retired {
+		// This request may finish on its captured route/settings, but an actual
+		// retirement while dialing must not resurrect its old generation.
+		c.removed = true
+	} else {
+		p.all[c] = struct{}{}
+	}
 	p.mu.Unlock()
 	return &Lease{pool: p, c: c}, handshake, nil
+}
+
+// routeConfigIdentity hashes only settings fixed into an established WebSocket.
+// New-dial-only timeouts and HTTP cache tuning must not break sticky reuse;
+// AcquireRoute still supplies the captured config when a new transport is needed.
+// Global proxy mode and Plus pool definitions cannot select egress or force a
+// different session here; those are already captured by Route.
+func routeConfigIdentity(cfg pluginconfig.Config) [sha256.Size]byte {
+	dialConfig := pluginconfig.Config{
+		TCPKeepAliveSeconds:      cfg.TCPKeepAliveSeconds,
+		MaxWebSocketMessageBytes: cfg.MaxWebSocketMessageBytes,
+		ExtraHeaders:             cfg.ExtraHeaders,
+		RequestTimezoneMode:      cfg.RequestTimezoneMode,
+		FixedRequestTimezone:     cfg.FixedRequestTimezone,
+		RequestTimezoneProbeURLs: cfg.RequestTimezoneProbeURLs,
+	}
+	if len(dialConfig.ExtraHeaders) == 0 {
+		dialConfig.ExtraHeaders = nil
+	}
+	if len(dialConfig.RequestTimezoneProbeURLs) == 0 {
+		dialConfig.RequestTimezoneProbeURLs = nil
+	}
+	// Config contains only JSON-serializable settings, and json.Marshal sorts
+	// map keys, so equivalent header maps produce a stable digest.
+	encoded, _ := json.Marshal(dialConfig)
+	return sha256.Sum256(encoded)
 }
 
 // checkoutLocked 从空闲簿记中切除连接（被内联进 Acquire 的两处 checkout 段）。
@@ -347,12 +451,40 @@ func (p *Pool) release(c *conn, sticky string, broken bool) {
 	c.idleSince = time.Now()
 	p.idle[c.key] = append(p.idle[c.key], c)
 	if sk := strings.TrimSpace(sticky); sk != "" {
-		key := stickyKey(c.acct, sk)
+		key := routeStickyKey(c.acct, c.stickyPartition, sk)
 		p.sticky[key] = c
 		c.stickyKeys[key] = struct{}{}
 	}
 	p.pruneKeyLocked(c.key)
+	if c.stickyPartition != "" {
+		p.pruneRoutesLocked()
+	}
 	p.mu.Unlock()
+}
+
+// pruneRoutesLocked prevents session partitions from multiplying idle budgets.
+// Explicit routes share one per-account budget, with MaxCachedTransports also
+// bounding their global idle connection (and hence bucket) count. Active streams
+// and the legacy API's per-key idle semantics are deliberately untouched.
+func (p *Pool) pruneRoutesLocked() {
+	var idle []*conn
+	for c := range p.all {
+		if c.stickyPartition != "" && !c.inUse && !c.removed {
+			idle = append(idle, c)
+		}
+	}
+	sort.Slice(idle, func(i, j int) bool { return idle[i].idleSince.After(idle[j].idleSince) })
+	perAccount := make(map[int64]int)
+	kept := 0
+	for _, c := range idle {
+		if kept < p.cfg.MaxCachedTransports && perAccount[c.acct] < p.cfg.MaxIdleWebSocketsPerAccount {
+			kept++
+			perAccount[c.acct]++
+			continue
+		}
+		p.removeLocked(c)
+		go closeConn(c.ws)
+	}
 }
 
 // pruneKeyLocked 把同一 key 的空闲连接裁剪到上限以内，裁最久空闲者
@@ -488,6 +620,13 @@ func scopedConnectionKey(baseKey string, scope RequestScope) string {
 // stickyKey 生成会话粘性 key（@0x100527980）。
 func stickyKey(accountID int64, responseID string) string {
 	return strconv.FormatInt(accountID, 10) + "|" + strings.TrimSpace(responseID)
+}
+
+func routeStickyKey(accountID int64, partition, responseID string) string {
+	if partition == "" {
+		return stickyKey(accountID, responseID)
+	}
+	return strconv.FormatInt(accountID, 10) + "|" + partition + "|" + strings.TrimSpace(responseID)
 }
 
 // closeConn 优雅关闭（1000）后立即关闭底层连接（@0x100527a10）。

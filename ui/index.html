@@ -9,7 +9,7 @@
 <body>
   <main class="card">
     <h1>OpenAI OAuth WS + SSE 加速器</h1>
-    <p class="hint">只处理 OpenAI OAuth 账号的流式 Responses；其他平台或认证类型（如 API Key）的请求不会进入本插件。账号分组、Codex 指纹、订阅档位、调度参数和自动代理策略位于“OpenAI OAuth 出站传输”插件。</p>
+    <p class="hint">只处理 OpenAI OAuth 账号的流式 Responses；其他平台或认证类型（如 API Key）的请求不会进入本插件。账号分组、Codex 指纹、订阅档位、调度参数和其他自动代理策略仍位于“OpenAI OAuth 出站传输”插件；下方 Plus 代理池仅控制符合条件的已分配账号的出口。</p>
     <form id="config-form">
       <section>
         <h2>传输加速</h2>
@@ -41,6 +41,26 @@
           <label>最大 WS 消息（字节）<input name="max_websocket_message_bytes" type="number" min="1048576" value="16777216"></label>
         </div>
         <p class="hint">空闲超时从请求完成、连接归还后计时，不限制单次请求的总时长。首事件之后每次完整 WS 消息读取受读取超时限制；0 表示不限。保存或测试配置不会中断进行中的请求；修改出站代理、最大 WS 消息、请求时区设置、关闭 WS，或名单变化使某些账号不再走 WS 时，相关 WS 在当前请求结束后关闭，下一次请求重新握手。</p>
+      </section>
+      <section id="plus-proxy-section" aria-labelledby="plus-proxy-heading">
+        <h2 id="plus-proxy-heading">Plus 专属代理池</h2>
+        <p class="hint">仅当请求账号使用 access-token，且可信订阅档位精确为 plus 时，才会使用已分配的代理池。Pro / Team / Business / Enterprise / free / unknown 均跳过；账号分配本身不能把账号标记为 Plus，也不修改宿主账号策略。</p>
+        <p class="hint">没有默认池。未分配或不符合条件的账号仍按上方全局代理模式处理。新会话优先选择活跃请求最少的节点，再按绑定会话数最少选择；同一会话保持节点粘性，不逐请求轮换。</p>
+        <p class="hint">当前宿主没有受支持的账号列表桥接，请从宿主后台复制数字账号 ID，不能在此查询或修改账号档位。代理 URL 可能包含凭据，请勿分享配置或截图。</p>
+        <div class="editor-heading">
+          <h3>代理池</h3>
+          <button id="plus-proxy-add-pool" type="button" class="secondary">添加代理池</button>
+        </div>
+        <p id="plus-proxy-pools-empty" class="empty-state">尚未配置代理池，现有全局代理行为不变。</p>
+        <div id="plus-proxy-pools" class="editor-list"></div>
+        <p id="plus-proxy-limits" class="hint">最多 32 个池，每池 1–128 个节点，合计最多 1,024 个；池 ID 为 1–64 位字母、数字、点、下划线或连字符，以字母或数字开头，区分大小写。URL 支持 http / https / socks5 / socks5h；仅允许主机、端口、可选凭据及末尾 /，不允许查询参数或片段。保存时会规范化并去重。</p>
+        <div class="editor-heading">
+          <h3>账号分配</h3>
+          <button id="plus-proxy-add-account" type="button" class="secondary">添加账号分配</button>
+        </div>
+        <p id="plus-proxy-accounts-empty" class="empty-state">尚未分配账号；创建代理池不会自动分配账号。</p>
+        <div id="plus-proxy-accounts" class="editor-list"></div>
+        <p class="hint">每个账号 ID 最多分配一个池，最多 1,024 个账号分配。为避免浏览器精度丢失，本页仅接受不超过 9,007,199,254,740,991 的账号 ID。移除分配后，该账号恢复全局代理规则。移除代理池前请先移除或更改引用它的分配；修改池 ID 会同步更新本页对应分配。</p>
       </section>
       <section>
         <h2>请求时区绑定</h2>

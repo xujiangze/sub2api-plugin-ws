@@ -152,8 +152,11 @@ async function save(initial, selected, want) {
   const listeners = {};
   const nodes = Object.fromEntries(['status', 'fixed-proxy-row', 'ws-accounts-row',
     'ws-accounts-label', 'fixed-timezone-row', 'timezone-probe-urls-row',
+    'plus-proxy-pools', 'plus-proxy-accounts', 'plus-proxy-add-pool',
+    'plus-proxy-add-account', 'plus-proxy-pools-empty', 'plus-proxy-accounts-empty',
     'iana-timezones', 'save', 'test'].map((id) => [id, {
-      style: {}, addEventListener(event, handler) { listeners[id + ':' + event] = handler; }
+      style: {}, replaceChildren() {},
+      addEventListener(event, handler) { listeners[id + ':' + event] = handler; }
     }]));
   nodes['config-form'] = form;
   const payloads = [];

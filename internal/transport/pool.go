@@ -44,6 +44,7 @@ type state struct {
 	cfg        pluginconfig.Config // +0x000 值拷贝
 	mu         sync.Mutex          // +0x0a8
 	transports map[string]*entry   // +0x0b0 accountID|proxy → entry
+	retired    bool                // guarded by mu; explicit acquisitions cannot repopulate it
 }
 
 // entry 是一个分桶的传输实例（32 字节）。
@@ -53,6 +54,7 @@ type entry struct {
 	lastUsed      atomic.Int64      // +0x10 time.Now().UnixNano()（release-store 写入）
 	refs          atomic.Int64      // +0x18 在用计数；0 = 空闲可回收
 	proxyIdentity [sha256.Size]byte // 建立 transport 时的真实代理摘要
+	retired       atomic.Bool       // close newly idle connections after the final release
 }
 
 // newState 构造 state（在 New/Apply 中被内联）。
@@ -141,13 +143,64 @@ func (p *Pool) AcquireWithIdentity(accountID int64, maxConnsHint int32, proxyURL
 	return e.client, releaseOnce(e), sanitized, e.proxyIdentity, nil
 }
 
+// AcquireRoute acquires a transport using an explicit proxy/session route and
+// the request's transport settings. Unlike AcquireWithIdentity, it does not
+// resolve pool-global proxy mode and never buckets by a sanitized proxy URL.
+// The returned opaque key partitions both credentials and sessions; identity
+// belongs to the actual transport and describes only its proxy, not its session.
+func (p *Pool) AcquireRoute(accountID int64, maxConnsHint int32, cfg pluginconfig.Config, route Route) (*http.Client, func(), string, [sha256.Size]byte, error) {
+	if p == nil {
+		return nil, nil, "", [sha256.Size]byte{}, errors.New("传输池尚未初始化")
+	}
+	s := p.ptr.Load()
+	if s == nil {
+		return nil, nil, "", [sha256.Size]byte{}, errors.New("传输池尚未初始化")
+	}
+	// Only connection settings participate here. Request-local cfg is the source
+	// of truth even when Apply has already installed a different global snapshot.
+	settings := [...]int{cfg.DialTimeoutSeconds, cfg.TCPKeepAliveSeconds,
+		cfg.TLSHandshakeTimeoutSeconds, cfg.MaxIdleConnections,
+		cfg.MaxIdleConnectionsPerHost, cfg.MaxConnectionsPerHost,
+		cfg.IdleHTTPConnectionTimeoutSeconds}
+	key := strconv.FormatInt(accountID, 10) + "|" + route.Key() + fmt.Sprintf("|%v|%t", settings, cfg.EnableHTTP2)
+	now := time.Now().UnixNano()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.transports[key]; e != nil {
+		e.lastUsed.Store(now)
+		e.refs.Add(1)
+		return e.client, releaseOnce(e), route.Key(), e.proxyIdentity, nil
+	}
+	// Cache capacity is pool-global policy, not captured connection tuning.
+	if !s.retired && len(s.transports) >= s.cfg.MaxCachedTransports && !s.evictOldestIdleLocked() {
+		return nil, nil, "", [sha256.Size]byte{}, errors.New("连接池缓存已满且当前没有可回收连接")
+	}
+	tr, err := buildTransport(route.ProxyURL(), maxConnsHint, cfg)
+	if err != nil {
+		return nil, nil, "", [sha256.Size]byte{}, err
+	}
+	e := &entry{client: &http.Client{Transport: tr}, tr: tr, proxyIdentity: route.Identity()}
+	if s.retired {
+		// Apply may have retired the snapshot after ptr.Load. Let this request
+		// finish with its own settings, but never resurrect the retired cache.
+		e.retired.Store(true)
+	} else {
+		s.transports[key] = e
+	}
+	e.lastUsed.Store(now)
+	e.refs.Add(1)
+	return e.client, releaseOnce(e), route.Key(), e.proxyIdentity, nil
+}
+
 // releaseOnce 生成幂等的引用释放闭包（Acquire.func1/.func1.1 @0x100519700）。
 func releaseOnce(e *entry) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			e.lastUsed.Store(time.Now().UnixNano())
-			e.refs.Add(-1)
+			if e.refs.Add(-1) == 0 && e.retired.Load() {
+				e.tr.CloseIdleConnections()
+			}
 		})
 	}
 }
@@ -156,7 +209,9 @@ func releaseOnce(e *entry) func() {
 func (s *state) closeIdle() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.retired = true
 	for _, e := range s.transports {
+		e.retired.Store(true)
 		e.tr.CloseIdleConnections()
 	}
 }

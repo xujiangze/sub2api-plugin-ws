@@ -63,6 +63,10 @@ type Config struct {
 
 	// 仅对 gpt-6.2-sol、gpt-6.2-astra 的已知默认指令全文启用缓存修复，默认关闭。
 	GPT62CacheDefaultInstructions bool `json:"gpt62_cache_default_instructions"`
+
+	// Plus 代理池仅声明节点与账号分配，不改变账号的订阅档位或全局代理规则。
+	PlusProxyPools    []PlusProxyPool    `json:"plus_proxy_pools"`
+	PlusProxyAccounts []PlusProxyAccount `json:"plus_proxy_accounts"`
 }
 
 // rawConfig 全部为指针字段：nil 表示用户未设置，用于区分"未出现"与"零值"。
@@ -93,6 +97,9 @@ type rawConfig struct {
 	FixedRequestTimezone         *string  `json:"fixed_request_timezone"`
 	RequestTimezoneProbeURLs     []string `json:"request_timezone_probe_urls"`
 	GPT62CacheDefaultInstructions *bool   `json:"gpt62_cache_default_instructions"`
+
+	PlusProxyPools    []PlusProxyPool    `json:"plus_proxy_pools"`
+	PlusProxyAccounts []PlusProxyAccount `json:"plus_proxy_accounts"`
 }
 
 // Default 返回默认配置。
@@ -131,6 +138,8 @@ func Default() Config {
 		FixedRequestTimezone:             "",
 		RequestTimezoneProbeURLs:         []string{},
 		GPT62CacheDefaultInstructions:    false,
+		PlusProxyPools:                   []PlusProxyPool{},
+		PlusProxyAccounts:                []PlusProxyAccount{},
 	}
 }
 
@@ -161,6 +170,9 @@ func Parse(data []byte) (Config, []byte, error) {
 	}
 	applyRaw(&cfg, &raw)
 	if err := cfg.Validate(); err != nil {
+		return Config{}, nil, err
+	}
+	if err := cfg.normalizePlusProxyPools(); err != nil {
 		return Config{}, nil, err
 	}
 	normalized, err := json.Marshal(cfg)
@@ -250,6 +262,15 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 	}
 	if raw.GPT62CacheDefaultInstructions != nil {
 		cfg.GPT62CacheDefaultInstructions = *raw.GPT62CacheDefaultInstructions
+	}
+	if raw.PlusProxyPools != nil {
+		cfg.PlusProxyPools = clonePlusProxyPools(raw.PlusProxyPools)
+	}
+	if raw.PlusProxyAccounts != nil {
+		cfg.PlusProxyAccounts = append([]PlusProxyAccount{}, raw.PlusProxyAccounts...)
+		for i := range cfg.PlusProxyAccounts {
+			cfg.PlusProxyAccounts[i].PoolID = strings.TrimSpace(cfg.PlusProxyAccounts[i].PoolID)
+		}
 	}
 }
 
@@ -354,7 +375,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("request_timezone_probe_urls: %w", err)
 		}
 	}
-	return nil
+	return c.validatePlusProxy()
 }
 
 func validateProbeURL(raw string) error {
