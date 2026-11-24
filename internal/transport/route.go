@@ -34,10 +34,7 @@ func NewRoute(proxyURL, sessionKey string) (Route, error) {
 			return Route{}, err
 		}
 	}
-	identity := sha256.Sum256([]byte("direct"))
-	if parsed != nil {
-		identity = sha256.Sum256([]byte(parsed.String()))
-	}
+	identity := egressIdentity(parsed)
 	r := Route{
 		proxyURL:        parsed,
 		proxyIdentity:   identity,
@@ -61,7 +58,7 @@ func (r Route) ProxyURL() *url.URL {
 // or of "direct". It describes egress, independently of the session identity.
 func (r Route) Identity() [sha256.Size]byte {
 	if r.key == "" {
-		return sha256.Sum256([]byte("direct"))
+		return directIdentity
 	}
 	return r.proxyIdentity
 }

@@ -141,3 +141,21 @@ func TestPoolEvictAndApply(t *testing.T) {
 		t.Fatal("Apply 后配置未生效")
 	}
 }
+
+func TestRouteConnectTimeoutIsCappedForPoolFailover(t *testing.T) {
+	for _, tc := range []struct {
+		dialSeconds int
+		want        time.Duration
+	}{
+		{30, 10 * time.Second},
+		{10, 10 * time.Second},
+		{5, 5 * time.Second},
+		{0, 10 * time.Second},
+	} {
+		cfg := pluginconfig.Default()
+		cfg.DialTimeoutSeconds = tc.dialSeconds
+		if got := routeConnectTimeout(cfg); got != tc.want {
+			t.Errorf("dial_timeout_seconds=%d: route connect timeout %v, want %v", tc.dialSeconds, got, tc.want)
+		}
+	}
+}

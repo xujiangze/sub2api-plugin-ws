@@ -1,8 +1,13 @@
 // Package pluspool schedules process-local, sticky proxy routes for pluspool
 // requests. Share one Router across accounts and pools to balance their combined
 // load; requests on other proxy paths are not counted. Bindings do not survive a
-// process restart. Only bindings idle for longer than IdleTTL and without active
-// leases expire; capacity pressure never evicts a live or unexpired route.
+// process restart.
+//
+// A session normally stays on its node. It moves, and its egress IP may change,
+// when its node fails before a request is sent, is removed from the pool, or
+// has failed repeatedly and is cooling down. Bookkeeping never fails a request:
+// at capacity the least recently used idle binding is evicted, and when every
+// binding is active the request is served without registering its session.
 package pluspool
 
 import (
@@ -12,40 +17,37 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-// ErrCapacity means all route or stable-session slots are still live or within
-// their idle TTL. Existing bindings remain usable at capacity.
-var ErrCapacity = errors.New("pluspool: binding capacity reached")
-
 // ErrInvalidPool reports a missing pool identity or an unusable proxy URL list.
 var ErrInvalidPool = errors.New("pluspool: invalid pool")
 
-// ErrBindingUnavailable prevents migrating a session after its pool assignment
-// or its exact proxy URL (including credentials) changes.
-var ErrBindingUnavailable = errors.New("pluspool: bound proxy unavailable")
+// AnonymousPartition is the connection partition shared by routes that have
+// no stable session, so their idle connections share one bounded bucket.
+const AnonymousPartition = "anonymous"
 
-// ErrUnknownPrevious means no retained response alias or already-known stable
-// session can recover a route. The caller can preserve its original proxy path
-// instead of inventing a migration onto a new pluspool node.
-var ErrUnknownPrevious = errors.New("pluspool: unknown previous response")
-
-// ErrBindingConflict means the stable session and previous response identify
-// different routes, or the response ID was bound by multiple routes.
-var ErrBindingConflict = errors.New("pluspool: conflicting route bindings")
+// A route leaves a cooling node only after this many consecutive failures, so
+// one transient failure does not move every session bound to the node. New
+// routes avoid a cooling node after its first failure.
+const migrateAfterFailures = 2
 
 // Options controls the lifetime and size of a Router's process-local bindings.
 type Options struct {
 	// IdleTTL defaults to 24 hours when nonpositive. Time starts at release.
 	IdleTTL time.Duration
 	// MaxBindings defaults to 65536 when nonpositive. It independently caps
-	// canonical routes, stable-session aliases, and retained response aliases.
-	// Only response aliases may be evicted before their route's idle TTL;
-	// the newest BindResponse mappings are retained.
+	// session bindings, stable-session aliases, and retained response aliases.
+	// Requests without a stable session never take a binding slot.
 	MaxBindings int
+	// FailureCooldown defaults to 15 seconds when nonpositive. It doubles with
+	// each consecutive failure of a node, up to MaxFailureCooldown, which
+	// defaults to 5 minutes.
+	FailureCooldown    time.Duration
+	MaxFailureCooldown time.Duration
 	// Now defaults to time.Now. Calls are serialized by the Router.
 	Now func() time.Time
 }
@@ -62,8 +64,11 @@ type Router struct {
 	bindingCount  int
 	ttl           time.Duration
 	maxBindings   int
+	cooldown      time.Duration
+	maxCooldown   time.Duration
 	now           func() time.Time
 	cursor        int
+	lastSweep     time.Time
 }
 
 // Only fixed-size digests of caller-provided identifiers are retained, including
@@ -73,12 +78,17 @@ type lookupKey struct {
 	digest    [sha256.Size]byte
 }
 
+// A binding is one route partition: a session or a response chain. Bindings
+// without a stable session are not counted; they live only through their active
+// leases and response aliases. A binding's node may be stale after the node was
+// forgotten; resolveLocked replaces it before use.
 type binding struct {
 	node      *node
-	pool      [sha256.Size]byte
 	accountID int64
 	key       string
+	partition string
 	active    int
+	counted   bool
 	sessions  []lookupKey
 	responses list.List
 	idleSince time.Time
@@ -94,8 +104,8 @@ type responseAlias struct {
 	conflicted   bool
 }
 
-// idleQueue holds only bindings without active leases, oldest idle time first.
-// Unlike an append-only expiry log, it cannot accumulate entries on reuse.
+// idleQueue holds only counted bindings without active leases, oldest idle time
+// first. Unlike an append-only expiry log, it cannot accumulate entries on reuse.
 type idleQueue []*binding
 
 func (q idleQueue) Len() int           { return len(q) }
@@ -118,17 +128,26 @@ func (q *idleQueue) Pop() any {
 	return b
 }
 
+// Nodes are shared by every pool and account using the exact same proxy URL.
 type node struct {
-	url    string
-	active int
-	bound  int
+	url           string
+	active        int
+	bound         int
+	failures      int
+	cooldownUntil time.Time
 }
 
-// Lease represents one request on an immutable proxy and route partition.
+func (n *node) coolingDown(now time.Time) bool { return now.Before(n.cooldownUntil) }
+
+// Lease represents one request. It counts against one node at a time and keeps
+// its pool snapshot so a failed node can be replaced within the same request.
 // Its methods, including Release and BindResponse, are safe for concurrent use.
 type Lease struct {
 	router   *Router
 	binding  *binding
+	node     *node
+	urls     []string
+	tried    map[string]struct{}
 	released bool
 }
 
@@ -140,6 +159,12 @@ func New(options Options) *Router {
 	if options.MaxBindings <= 0 {
 		options.MaxBindings = 65536
 	}
+	if options.FailureCooldown <= 0 {
+		options.FailureCooldown = 15 * time.Second
+	}
+	if options.MaxFailureCooldown <= 0 {
+		options.MaxFailureCooldown = 5 * time.Minute
+	}
 	if options.Now == nil {
 		options.Now = time.Now
 	}
@@ -149,137 +174,306 @@ func New(options Options) *Router {
 		responses:   make(map[lookupKey]*responseAlias),
 		ttl:         options.IdleTTL,
 		maxBindings: options.MaxBindings,
+		cooldown:    options.FailureCooldown,
+		maxCooldown: max(options.FailureCooldown, options.MaxFailureCooldown),
 		now:         options.Now,
 	}
 }
 
 // Acquire selects an exact, credential-sensitive proxy URL for one request.
 // Sessions and response IDs are scoped to accountID, not to a config snapshot or
-// access token. Known response IDs recover the same canonical route even when a
-// stable session is absent or newly supplied. Conflicting bindings fail closed.
-// Unknown response IDs may use an already-known stable session; otherwise they
-// return ErrUnknownPrevious even if a new session string was supplied. With
-// neither identifier a fresh anonymous route is created.
+// access token. A known, unambiguous previous response wins over the session,
+// because it names the route whose connection produced that response; the
+// session is then attached to that route. Unknown or ambiguous previous
+// responses are ignored. Without either identifier a fresh route is created
+// that holds no binding slot. A route whose node left the pool, or is cooling
+// down while a healthy node exists, moves to the least-busy node.
 func (r *Router) Acquire(accountID int64, poolID string, proxyURLs []string, sessionKey, previousResponseID string) (*Lease, error) {
-	urls, allowed, err := validatePool(poolID, proxyURLs)
+	urls, err := validatePool(poolID, proxyURLs)
 	if err != nil {
 		return nil, err
 	}
-	pool := sha256.Sum256([]byte(poolID))
 	hasSession := strings.TrimSpace(sessionKey) != ""
-	hasPrevious := strings.TrimSpace(previousResponseID) != ""
 	session := lookupKey{accountID: accountID, digest: sha256.Sum256([]byte(sessionKey))}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pruneLocked(r.now())
-	var stable, previous *binding
-	if hasSession {
-		stable = r.sessions[session]
-	}
+	now := r.now()
+	r.pruneLocked(now)
+	var b *binding
 	if validResponseID(previousResponseID) {
 		key := lookupKey{accountID: accountID, digest: sha256.Sum256([]byte(previousResponseID))}
-		if alias := r.responses[key]; alias != nil {
-			if alias.conflicted {
-				return nil, ErrBindingConflict
-			}
-			previous = alias.binding
+		if alias := r.responses[key]; alias != nil && !alias.conflicted {
+			b = alias.binding
 		}
 	}
-	if stable != nil && previous != nil && stable != previous {
-		return nil, ErrBindingConflict
-	}
-	b := stable
-	if b == nil {
-		b = previous
+	if b == nil && hasSession {
+		b = r.sessions[session]
 	}
 	if b != nil {
-		if _, ok := allowed[b.node.url]; !ok || b.pool != pool {
-			return nil, ErrBindingUnavailable
-		}
-		if hasSession && stable == nil {
-			if len(r.sessions) >= r.maxBindings {
-				return nil, ErrCapacity
-			}
-			r.sessions[session] = b
-			b.sessions = append(b.sessions, session)
-		}
-		if b.idleIndex >= 0 {
-			heap.Remove(&r.idle, b.idleIndex)
-		}
-		b.active++
-		b.node.active++
-		return &Lease{router: r, binding: b}, nil
+		r.resolveLocked(b)
 	}
-	if hasPrevious {
-		return nil, ErrUnknownPrevious
-	}
-	if r.bindingCount >= r.maxBindings || (hasSession && len(r.sessions) >= r.maxBindings) {
-		return nil, ErrCapacity
-	}
-
-	selectedIndex := 0
-	bestActive, bestBound := int(^uint(0)>>1), int(^uint(0)>>1)
-	for offset := range urls {
-		i := (r.cursor + offset) % len(urls)
-		active, bound := 0, 0
-		if n := r.nodes[urls[i]]; n != nil {
-			active, bound = n.active, n.bound
+	switch {
+	case b == nil:
+		key := rand.Text()
+		partition := key
+		if !hasSession {
+			partition = AnonymousPartition
 		}
-		if active < bestActive || (active == bestActive && bound < bestBound) {
-			selectedIndex, bestActive, bestBound = i, active, bound
+		b = &binding{node: r.pickLocked(urls, nil, now), accountID: accountID, key: key, partition: partition, idleIndex: -1}
+	case !slices.Contains(urls, b.node.url):
+		r.moveLocked(b, r.pickLocked(urls, nil, now), now)
+	case b.node.coolingDown(now) && b.node.failures >= migrateAfterFailures:
+		if next := r.pickLocked(urls, nil, now); !next.coolingDown(now) {
+			r.moveLocked(b, next, now)
 		}
 	}
-	r.cursor = (selectedIndex + 1) % len(urls)
-	rawURL := urls[selectedIndex]
-	selected := r.nodes[rawURL]
-	if selected == nil {
-		selected = &node{url: rawURL}
-		r.nodes[rawURL] = selected
+	// Mark the route active before attaching a session, so that capacity
+	// eviction can never remove the route this request is about to use.
+	if b.idleIndex >= 0 {
+		heap.Remove(&r.idle, b.idleIndex)
 	}
-	selected.active++
-	selected.bound++
-	b = &binding{node: selected, pool: pool, accountID: accountID, key: rand.Text(), active: 1, idleIndex: -1}
-	r.bindingCount++
-	if hasSession {
-		r.sessions[session] = b
-		b.sessions = append(b.sessions, session)
+	b.active++
+	b.node.active++
+	if hasSession && r.sessions[session] != b {
+		r.attachSessionLocked(session, b, now)
 	}
-	return &Lease{router: r, binding: b}, nil
+	return &Lease{router: r, binding: b, node: b.node, urls: urls, tried: map[string]struct{}{b.node.url: {}}}, nil
 }
 
-func validatePool(poolID string, proxyURLs []string) ([]string, map[string]struct{}, error) {
+func validatePool(poolID string, proxyURLs []string) ([]string, error) {
 	if strings.TrimSpace(poolID) == "" || len(proxyURLs) == 0 {
-		return nil, nil, ErrInvalidPool
+		return nil, ErrInvalidPool
 	}
 	urls := make([]string, 0, len(proxyURLs))
-	allowed := make(map[string]struct{}, len(proxyURLs))
 	for _, rawURL := range proxyURLs {
 		parsed, err := url.Parse(rawURL)
 		if err != nil || strings.TrimSpace(rawURL) != rawURL || parsed.Scheme == "" || parsed.Hostname() == "" {
-			return nil, nil, ErrInvalidPool
+			return nil, ErrInvalidPool
 		}
-		if _, duplicate := allowed[rawURL]; !duplicate {
-			allowed[rawURL] = struct{}{}
+		if !slices.Contains(urls, rawURL) {
 			urls = append(urls, rawURL)
 		}
 	}
-	return urls, allowed, nil
+	return urls, nil
 }
 
-// ProxyURL returns the exact configured URL, including any credentials.
-func (l *Lease) ProxyURL() string { return l.binding.node.url }
+// pickLocked returns the least-busy healthy node: fewest active requests, then
+// fewest bound sessions, then rotation. Cooling nodes are used only when no
+// healthy candidate remains, earliest recovery first. It returns nil only when
+// exclude covers every URL.
+func (r *Router) pickLocked(urls []string, exclude map[string]struct{}, now time.Time) *node {
+	best := -1
+	var bestNode *node
+	for offset := range urls {
+		i := (r.cursor + offset) % len(urls)
+		if _, skip := exclude[urls[i]]; skip {
+			continue
+		}
+		n := r.nodes[urls[i]]
+		if n == nil {
+			n = &node{url: urls[i]}
+		}
+		if best < 0 || preferNode(n, bestNode, now) {
+			best, bestNode = i, n
+		}
+	}
+	if best < 0 {
+		return nil
+	}
+	r.cursor = (best + 1) % len(urls)
+	if n := r.nodes[urls[best]]; n != nil {
+		return n
+	}
+	r.nodes[urls[best]] = bestNode
+	return bestNode
+}
 
-// SessionKey returns the canonical opaque route partition key. It is identical
-// across turns and all stable-session/response aliases of this route, including
-// anonymous chains, and contains no input session, response, or proxy secrets.
-func (l *Lease) SessionKey() string { return l.binding.key }
+// resolveLocked points b at the current node object for its URL. A node is
+// forgotten when nothing references it, which can leave a binding without a
+// session holding a stale object; counting load or failures on that object
+// would hide them from selection.
+func (r *Router) resolveLocked(b *binding) {
+	if current := r.nodes[b.node.url]; current != nil {
+		b.node = current
+		return
+	}
+	stale := b.node
+	b.node = &node{url: stale.url, bound: stale.bound}
+	r.nodes[stale.url] = b.node
+}
+
+func preferNode(a, b *node, now time.Time) bool {
+	if aCooling, bCooling := a.coolingDown(now), b.coolingDown(now); aCooling != bCooling {
+		return !aCooling
+	} else if aCooling {
+		return a.cooldownUntil.Before(b.cooldownUntil)
+	}
+	if a.active != b.active {
+		return a.active < b.active
+	}
+	return a.bound < b.bound
+}
+
+// moveLocked points future requests of b at next. Active leases keep counting
+// against the node they started on.
+func (r *Router) moveLocked(b *binding, next *node, now time.Time) {
+	if b.node == next {
+		return
+	}
+	previous := b.node
+	if b.counted {
+		previous.bound--
+		next.bound++
+	}
+	b.node = next
+	r.dropIdleNodeLocked(previous, now)
+}
+
+// attachSessionLocked points a stable session at b. A route takes a binding
+// slot when its first session attaches. At capacity the least recently used
+// idle binding is evicted; if every binding is active the session stays
+// unattached and only this request uses b.
+func (r *Router) attachSessionLocked(session lookupKey, b *binding, now time.Time) {
+	previous := r.sessions[session]
+	for {
+		needBinding, needSession := 0, 0
+		if !b.counted {
+			needBinding = 1
+		}
+		if previous == nil {
+			needSession = 1
+		}
+		if r.bindingCount+needBinding <= r.maxBindings && len(r.sessions)+needSession <= r.maxBindings {
+			break
+		}
+		if len(r.idle) == 0 {
+			return
+		}
+		victim := heap.Pop(&r.idle).(*binding)
+		r.removeLocked(victim, now)
+		if victim == previous {
+			previous = nil
+		}
+	}
+	if !b.counted {
+		b.counted = true
+		r.bindingCount++
+		b.node.bound++
+	}
+	if previous != nil {
+		previous.sessions = slices.DeleteFunc(previous.sessions, func(key lookupKey) bool { return key == session })
+	}
+	r.sessions[session] = b
+	b.sessions = append(b.sessions, session)
+}
+
+// ProxyURL returns the exact URL, including any credentials, of the node this
+// request currently uses. Failover may change it.
+func (l *Lease) ProxyURL() string {
+	l.router.mu.Lock()
+	defer l.router.mu.Unlock()
+	return l.node.url
+}
+
+// RouteKey returns the canonical opaque route partition key. It is identical
+// across turns, node moves, and all stable-session/response aliases of this
+// route, and contains no input session, response, or proxy secrets.
+func (l *Lease) RouteKey() string { return l.binding.key }
+
+// PartitionKey returns the key for connection pooling: the route key for a
+// route created with a stable session, otherwise AnonymousPartition. It never
+// changes during a route's life.
+func (l *Lease) PartitionKey() string { return l.binding.partition }
+
+// CanFailover reports whether the lease's pool snapshot has an untried node.
+func (l *Lease) CanFailover() bool {
+	l.router.mu.Lock()
+	defer l.router.mu.Unlock()
+	if l.released {
+		return false
+	}
+	for _, rawURL := range l.urls {
+		if _, tried := l.tried[rawURL]; !tried {
+			return true
+		}
+	}
+	return false
+}
+
+// Failover records that the lease's node failed before any request bytes were
+// sent, cools the node down, and moves the lease to an untried node: the route's
+// current node when a concurrent request already moved it to a healthy one,
+// otherwise the least-busy candidate. The route follows unless it already sits
+// on a healthy node. It returns false when every node has been tried.
+func (l *Lease) Failover() bool {
+	r := l.router
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if l.released {
+		return false
+	}
+	now := r.now()
+	r.failedLocked(l.node, now)
+	b := l.binding
+	if !b.removed {
+		r.resolveLocked(b)
+	}
+	next := b.node
+	if _, tried := l.tried[next.url]; tried || next.coolingDown(now) || !slices.Contains(l.urls, next.url) {
+		next = r.pickLocked(l.urls, l.tried, now)
+	}
+	if next == nil {
+		return false
+	}
+	l.node.active--
+	next.active++
+	l.node = next
+	l.tried[next.url] = struct{}{}
+	if !b.removed && b.node.coolingDown(now) {
+		r.moveLocked(b, next, now)
+	}
+	return true
+}
+
+// RecordFailure cools the lease's node down after it failed before any request
+// bytes were sent, without moving the request. Use it when no failover follows.
+func (l *Lease) RecordFailure() {
+	r := l.router
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !l.released {
+		r.failedLocked(l.node, r.now())
+	}
+}
+
+func (r *Router) failedLocked(n *node, now time.Time) {
+	n.failures++
+	n.cooldownUntil = now.Add(r.cooldownFor(n.failures))
+}
+
+func (r *Router) cooldownFor(failures int) time.Duration {
+	cooldown := r.cooldown
+	for ; failures > 1 && cooldown < r.maxCooldown; failures-- {
+		cooldown *= 2
+	}
+	return min(cooldown, r.maxCooldown)
+}
+
+// NodeReachable records that the lease's node carried request bytes, clearing
+// the node's failure history and cooldown.
+func (l *Lease) NodeReachable() {
+	l.router.mu.Lock()
+	defer l.router.mu.Unlock()
+	l.node.failures = 0
+	l.node.cooldownUntil = time.Time{}
+}
 
 // BindResponse associates a nonblank response ID of at most 1024 bytes with this
 // route. The newest mappings are retained in a separately bounded index. A
-// collision across routes makes the alias ambiguous: subsequent use fails closed
-// rather than choosing either route. Calls after Release are allowed while the
-// binding is unexpired, but do not extend its TTL or resurrect an expired route.
+// collision across routes makes the alias ambiguous, and later requests ignore
+// it. Calls after Release are allowed while the route is unexpired, but do not
+// extend its TTL or resurrect an expired route.
 func (l *Lease) BindResponse(id string) {
 	if !validResponseID(id) {
 		return
@@ -323,12 +517,15 @@ func (l *Lease) Release() {
 		return
 	}
 	l.released = true
-	l.binding.node.active--
-	l.binding.active--
-	l.binding.idleSince = r.now()
-	if l.binding.active == 0 {
-		heap.Push(&r.idle, l.binding)
+	now := r.now()
+	l.node.active--
+	b := l.binding
+	b.active--
+	b.idleSince = now
+	if b.active == 0 && b.counted && !b.removed {
+		heap.Push(&r.idle, b)
 	}
+	r.dropIdleNodeLocked(l.node, now)
 }
 
 func (r *Router) forgetResponseLocked(alias *responseAlias) {
@@ -341,21 +538,43 @@ func (r *Router) pruneLocked(now time.Time) {
 	for len(r.idle) > 0 {
 		b := r.idle[0]
 		if now.Sub(b.idleSince) <= r.ttl {
-			return
+			break
 		}
 		heap.Pop(&r.idle)
-		for _, session := range b.sessions {
-			delete(r.sessions, session)
+		r.removeLocked(b, now)
+	}
+	// A node that failed after its last use stays only while cooling down; sweep
+	// such nodes occasionally, since a removed node may never be touched again.
+	if now.Sub(r.lastSweep) >= time.Minute {
+		r.lastSweep = now
+		for _, n := range r.nodes {
+			r.dropIdleNodeLocked(n, now)
 		}
-		for b.responses.Len() > 0 {
-			r.forgetResponseLocked(b.responses.Front().Value.(*responseAlias))
-		}
-		b.sessions = nil
-		b.removed = true
+	}
+}
+
+// removeLocked expires or evicts an idle counted binding with all its aliases.
+func (r *Router) removeLocked(b *binding, now time.Time) {
+	for _, session := range b.sessions {
+		delete(r.sessions, session)
+	}
+	b.sessions = nil
+	for b.responses.Len() > 0 {
+		r.forgetResponseLocked(b.responses.Front().Value.(*responseAlias))
+	}
+	b.removed = true
+	if b.counted {
+		b.counted = false
 		r.bindingCount--
 		b.node.bound--
-		if b.node.bound == 0 && b.node.active == 0 {
-			delete(r.nodes, b.node.url)
-		}
+	}
+	r.dropIdleNodeLocked(b.node, now)
+}
+
+// dropIdleNodeLocked forgets an unused node, but keeps a cooling node's failure
+// history so repeated failures keep backing off.
+func (r *Router) dropIdleNodeLocked(n *node, now time.Time) {
+	if n.active == 0 && n.bound == 0 && !n.coolingDown(now) && r.nodes[n.url] == n {
+		delete(r.nodes, n.url)
 	}
 }

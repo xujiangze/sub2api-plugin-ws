@@ -2,6 +2,7 @@ package pluginconfig
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -75,6 +76,189 @@ func TestPlusProxyPoolLookupIsExplicitAndReturnsSnapshot(t *testing.T) {
 	cfg.PlusProxyAccounts[0].PoolID = "missing"
 	if _, ok := cfg.PlusProxyPool(42); ok {
 		t.Fatal("dangling assignment must not select an unrelated pool")
+	}
+}
+
+func TestParsePlusProxyDefaultPoolRoundTrip(t *testing.T) {
+	const pools = `"plus_proxy_pools":[{"id":"west","proxy_urls":["http://west.example:8080"]},{"id":"east","name":"East","proxy_urls":["http://east.example:8080"]}]`
+	for _, tc := range []struct {
+		name, value, want string
+	}{
+		{"unset", ``, ""},
+		{"null", `,"plus_proxy_default_pool_id":null`, ""},
+		{"empty", `,"plus_proxy_default_pool_id":""`, ""},
+		{"blank", `,"plus_proxy_default_pool_id":" \t\n "`, ""},
+		{"exact", `,"plus_proxy_default_pool_id":"east"`, "east"},
+		{"padded", `,"plus_proxy_default_pool_id":" east\t"`, "east"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, normalized, err := Parse([]byte(`{` + pools + tc.value + `}`))
+			if err != nil {
+				t.Fatalf("valid default pool config rejected: %v", err)
+			}
+			if cfg.PlusProxyDefaultPoolID != tc.want {
+				t.Fatalf("default pool ID = %q, want %q", cfg.PlusProxyDefaultPoolID, tc.want)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(normalized, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := string(fields["plus_proxy_default_pool_id"]), fmt.Sprintf("%q", tc.want); got != want {
+				t.Fatalf("normalized plus_proxy_default_pool_id = %s, want %s", got, want)
+			}
+			again, secondJSON, err := Parse(normalized)
+			if err != nil || again.PlusProxyDefaultPoolID != tc.want ||
+				!reflect.DeepEqual(again.PlusProxyPools, cfg.PlusProxyPools) || !reflect.DeepEqual(again.PlusProxyAccounts, cfg.PlusProxyAccounts) {
+				t.Fatalf("normalized default pool config must roundtrip unchanged: %+v, %v", again, err)
+			}
+			var second map[string]json.RawMessage
+			if err := json.Unmarshal(secondJSON, &second); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"plus_proxy_pools", "plus_proxy_accounts", "plus_proxy_default_pool_id"} {
+				if string(fields[key]) != string(second[key]) {
+					t.Errorf("%s changed on roundtrip: %s -> %s", key, fields[key], second[key])
+				}
+			}
+		})
+	}
+}
+
+func TestParsePlusProxyDefaultPoolMustReferenceExistingPool(t *testing.T) {
+	const want = "plus_proxy_default_pool_id 必须引用已存在的代理池"
+	validPool := `{"id":"west","proxy_urls":["http://west.example:8080"]}`
+	for _, tc := range []struct {
+		name, input string
+	}{
+		{"no pools", `{"plus_proxy_default_pool_id":"private-east"}`},
+		{"explicit empty pools", `{"plus_proxy_pools":[],"plus_proxy_default_pool_id":"private-east"}`},
+		{"unknown pool", `{"plus_proxy_pools":[` + validPool + `],"plus_proxy_default_pool_id":"private-east"}`},
+		{"IDs are case sensitive", `{"plus_proxy_pools":[` + validPool + `],"plus_proxy_default_pool_id":"West"}`},
+		{"display name is not an ID", `{"plus_proxy_pools":[{"id":"west","name":"private-east","proxy_urls":["http://a"]}],"plus_proxy_default_pool_id":"private-east"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, normalized, err := Parse([]byte(tc.input))
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("want %q, got %v", want, err)
+			}
+			if strings.Contains(err.Error(), "private-east") {
+				t.Fatalf("validation error must not echo the submitted value: %v", err)
+			}
+			if !reflect.DeepEqual(cfg, Config{}) || normalized != nil {
+				t.Fatal("invalid config must return zero config and no normalized JSON")
+			}
+		})
+	}
+	for _, value := range []string{`1`, `true`, `[]`, `{}`, `["west"]`} {
+		t.Run("type "+value, func(t *testing.T) {
+			cfg, normalized, err := Parse([]byte(`{"plus_proxy_pools":[` + validPool + `],"plus_proxy_default_pool_id":` + value + `}`))
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) || !reflect.DeepEqual(cfg, Config{}) || normalized != nil {
+				t.Fatalf("non-string default pool ID must be a type error, got %v", err)
+			}
+		})
+	}
+	cfg := Default()
+	cfg.PlusProxyPools = []PlusProxyPool{{ID: "west", ProxyURLs: []string{"http://west.example:8080"}}}
+	for _, value := range []string{" west ", "west/", "missing"} {
+		cfg.PlusProxyDefaultPoolID = value
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Validate(%q) = %v, want %q", value, err, want)
+		}
+	}
+	for _, value := range []string{"", "west"} {
+		cfg.PlusProxyDefaultPoolID = value
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate(%q) rejected a valid default pool: %v", value, err)
+		}
+	}
+}
+
+func TestPlusProxyPoolLookupDefaultPoolPrecedence(t *testing.T) {
+	cfg, _, err := Parse([]byte(`{
+		"plus_proxy_pools":[
+			{"id":"west","name":"West","proxy_urls":["http://west.example:8080"]},
+			{"id":"east","name":"East","proxy_urls":["http://east-1.example:8080","http://east-2.example:8080"]}
+		],
+		"plus_proxy_accounts":[{"account_id":42,"pool_id":"west"}],
+		"plus_proxy_default_pool_id":"east"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	east := PlusProxyPool{ID: "east", Name: "East", ProxyURLs: []string{"http://east-1.example:8080", "http://east-2.example:8080"}}
+	if pool, ok := cfg.PlusProxyPool(42); !ok || pool.ID != "west" {
+		t.Fatalf("an explicit assignment must win over the default pool: %#v, %v", pool, ok)
+	}
+	for _, accountID := range []int64{1, 7, math.MaxInt64} {
+		if pool, ok := cfg.PlusProxyPool(accountID); !ok || !reflect.DeepEqual(pool, east) {
+			t.Errorf("unassigned account %d must use the default pool: %#v, %v", accountID, pool, ok)
+		}
+	}
+	for _, accountID := range []int64{0, -1, math.MinInt64} {
+		if _, ok := cfg.PlusProxyPool(accountID); ok {
+			t.Errorf("account %d must never use the default pool", accountID)
+		}
+	}
+
+	first, _ := cfg.PlusProxyPool(7)
+	second, _ := cfg.PlusProxyPool(8)
+	first.ID = "changed"
+	first.ProxyURLs[0] = "http://mutated.example:8080"
+	first.ProxyURLs[1] = "http://mutated-2.example:8080"
+	if !reflect.DeepEqual(second, east) || !reflect.DeepEqual(cfg.PlusProxyPools[1], east) {
+		t.Fatal("default pool lookups must return private node slices that never alias the config")
+	}
+	if fresh, ok := cfg.PlusProxyPool(7); !ok || !reflect.DeepEqual(fresh, east) {
+		t.Fatal("mutating a returned default pool changed later lookups")
+	}
+
+	unset := cfg
+	unset.PlusProxyDefaultPoolID = ""
+	if _, ok := unset.PlusProxyPool(7); ok {
+		t.Fatal("without a default pool, unassigned accounts must keep the global proxy")
+	}
+	if pool, ok := unset.PlusProxyPool(42); !ok || pool.ID != "west" {
+		t.Fatal("clearing the default pool must keep explicit assignments")
+	}
+
+	dangling := cfg
+	dangling.PlusProxyAccounts = []PlusProxyAccount{{AccountID: 42, PoolID: "missing"}}
+	if _, ok := dangling.PlusProxyPool(42); ok {
+		t.Fatal("a dangling explicit assignment must not fall back to the default pool")
+	}
+	dangling.PlusProxyDefaultPoolID = "missing"
+	if _, ok := dangling.PlusProxyPool(7); ok {
+		t.Fatal("a dangling default pool must not select an unrelated pool")
+	}
+}
+
+func TestParsePlusProxyLegacyConfigWithoutDefaultPool(t *testing.T) {
+	const legacy = `{"proxy_mode":"disabled","plus_proxy_pools":[{"id":"west","name":"West","proxy_urls":["http://west.example:8080"]}],"plus_proxy_accounts":[{"account_id":42,"pool_id":"west"}]}`
+	cfg, normalized, err := Parse([]byte(legacy))
+	if err != nil {
+		t.Fatalf("v0.4.2 config must remain valid: %v", err)
+	}
+	want := Default()
+	want.ProxyMode = "disabled"
+	want.PlusProxyPools = []PlusProxyPool{{ID: "west", Name: "West", ProxyURLs: []string{"http://west.example:8080"}}}
+	want.PlusProxyAccounts = []PlusProxyAccount{{AccountID: 42, PoolID: "west"}}
+	if !reflect.DeepEqual(cfg, want) || cfg.PlusProxyDefaultPoolID != "" {
+		t.Fatalf("v0.4.2 config changed: %+v", cfg)
+	}
+	if pool, ok := cfg.PlusProxyPool(42); !ok || pool.ID != "west" {
+		t.Fatal("v0.4.2 explicit assignment lost")
+	}
+	if _, ok := cfg.PlusProxyPool(7); ok {
+		t.Fatal("v0.4.2 unassigned accounts must not gain a pool")
+	}
+	if _, got, err := cfg.ResolveProxy("http://account.example:8080"); err != nil || got != "direct" {
+		t.Fatalf("v0.4.2 global proxy changed: %q, %v", got, err)
+	}
+	again, _, err := Parse(normalized)
+	if err != nil || again.PlusProxyDefaultPoolID != "" || again.ProxyMode != want.ProxyMode ||
+		!reflect.DeepEqual(again.PlusProxyPools, want.PlusProxyPools) || !reflect.DeepEqual(again.PlusProxyAccounts, want.PlusProxyAccounts) {
+		t.Fatalf("v0.4.2 config must roundtrip unchanged: %+v, %v", again, err)
 	}
 }
 
@@ -296,6 +480,8 @@ func TestParsePlusProxyDefaultsPreserveGlobalProxy(t *testing.T) {
 		{"empty", "", "http://account.example:8080"},
 		{"explicit null pools", `{"plus_proxy_pools":null,"plus_proxy_accounts":null}`, "http://account.example:8080"},
 		{"explicit empty pools", `{"plus_proxy_pools":[],"plus_proxy_accounts":[]}`, "http://account.example:8080"},
+		{"explicit no default pool", `{"plus_proxy_default_pool_id":""}`, "http://account.example:8080"},
+		{"null default pool", `{"plus_proxy_default_pool_id":null}`, "http://account.example:8080"},
 		{"legacy account", `{"proxy_mode":"account"}`, "http://account.example:8080"},
 		{"legacy disabled", `{"proxy_mode":"disabled"}`, "direct"},
 		{"legacy fixed", `{"proxy_mode":"fixed","fixed_proxy_url":"socks5://fixed.example:1080"}`, "socks5://fixed.example:1080"},
@@ -313,6 +499,12 @@ func TestParsePlusProxyDefaultsPreserveGlobalProxy(t *testing.T) {
 				if string(fields[key]) != "[]" {
 					t.Errorf("%s must default to an empty array, got %s", key, fields[key])
 				}
+			}
+			if got := string(fields["plus_proxy_default_pool_id"]); got != `""` {
+				t.Errorf("plus_proxy_default_pool_id must default to an empty string, got %s", got)
+			}
+			if _, ok := cfg.PlusProxyPool(42); ok {
+				t.Error("no account may use a Plus pool by default")
 			}
 			_, got, err := cfg.ResolveProxy("http://account.example:8080")
 			if err != nil || got != tc.wantProxy {

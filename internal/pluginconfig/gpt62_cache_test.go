@@ -154,7 +154,7 @@ async function save(initial, selected, want) {
     'ws-accounts-label', 'fixed-timezone-row', 'timezone-probe-urls-row',
     'plus-proxy-pools', 'plus-proxy-accounts', 'plus-proxy-add-pool',
     'plus-proxy-add-account', 'plus-proxy-pools-empty', 'plus-proxy-accounts-empty',
-    'iana-timezones', 'save', 'test'].map((id) => [id, {
+    'plus-proxy-default-pool', 'iana-timezones', 'save', 'test'].map((id) => [id, {
       style: {}, replaceChildren() {},
       addEventListener(event, handler) { listeners[id + ':' + event] = handler; }
     }]));
@@ -178,7 +178,10 @@ async function save(initial, selected, want) {
   }
   vm.runInNewContext(source, {
     window: { Sub2APIPluginBridge: bridge },
-    document: { getElementById: (id) => nodes[id], body: { scrollHeight: 600 } },
+    document: {
+      getElementById: (id) => nodes[id], body: { scrollHeight: 600 },
+      createElement() { return {}; }, createDocumentFragment() { return { appendChild() {} }; }
+    },
     FormData
   });
   await Promise.resolve();

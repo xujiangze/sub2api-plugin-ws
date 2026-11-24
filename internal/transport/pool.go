@@ -110,37 +110,36 @@ func (p *Pool) AcquireWithIdentity(accountID int64, maxConnsHint int32, proxyURL
 	if err != nil {
 		return nil, nil, "", [sha256.Size]byte{}, err
 	}
-	identity := sha256.Sum256([]byte("direct"))
-	if resolved != nil {
-		identity = sha256.Sum256([]byte(resolved.String()))
-	}
 	key := strconv.FormatInt(accountID, 10) + "|" + sanitized
-
-	now := time.Now().UnixNano()
-	s.mu.Lock()
-	if e := s.transports[key]; e != nil {
-		e.lastUsed.Store(now)
-		e.refs.Add(1)
-		s.mu.Unlock()
-		return e.client, releaseOnce(e), sanitized, e.proxyIdentity, nil
-	}
-	if len(s.transports) >= s.cfg.MaxCachedTransports {
-		if !s.evictOldestIdleLocked() {
-			s.mu.Unlock()
-			return nil, nil, "", [sha256.Size]byte{}, errors.New("连接池缓存已满且当前没有可回收连接")
-		}
-	}
-	tr, err := buildTransport(resolved, maxConnsHint, s.cfg)
+	// Legacy acquisitions keep populating the snapshot they loaded, even after
+	// Apply has retired it.
+	e, release, err := s.acquireEntry(key, false, egressIdentity(resolved), func() (*http.Transport, error) {
+		return buildTransport(resolved, maxConnsHint, s.cfg)
+	})
 	if err != nil {
-		s.mu.Unlock()
 		return nil, nil, "", [sha256.Size]byte{}, err
 	}
-	e := &entry{client: &http.Client{Transport: tr}, tr: tr, proxyIdentity: identity}
-	s.transports[key] = e
-	e.lastUsed.Store(now)
-	e.refs.Add(1)
-	s.mu.Unlock()
-	return e.client, releaseOnce(e), sanitized, e.proxyIdentity, nil
+	return e.client, release, sanitized, e.proxyIdentity, nil
+}
+
+// maxRouteConnectTimeout caps the TCP connect timeout of explicit-route
+// transports. That net.Dialer opens the connection to the route's proxy (it is
+// also the SOCKS forward dialer), or to the upstream for direct egress. Explicit
+// routes come from Plus proxy pools whose nodes are interchangeable, so an
+// unreachable node should fail fast and let the caller try another node rather
+// than spend the whole dial_timeout_seconds budget. TLS and WebSocket handshake
+// timeouts, and legacy transports, keep using the configured values.
+const maxRouteConnectTimeout = 10 * time.Second
+
+// routeConnectTimeout returns the effective explicit-route connect timeout,
+// min(dial_timeout_seconds, maxRouteConnectTimeout). A non-positive dial timeout
+// would mean no limit at all, so it is capped as well.
+func routeConnectTimeout(cfg pluginconfig.Config) time.Duration {
+	timeout := time.Duration(cfg.DialTimeoutSeconds) * time.Second
+	if timeout <= 0 || timeout > maxRouteConnectTimeout {
+		return maxRouteConnectTimeout
+	}
+	return timeout
 }
 
 // AcquireRoute acquires a transport using an explicit proxy/session route and
@@ -148,6 +147,7 @@ func (p *Pool) AcquireWithIdentity(accountID int64, maxConnsHint int32, proxyURL
 // resolve pool-global proxy mode and never buckets by a sanitized proxy URL.
 // The returned opaque key partitions both credentials and sessions; identity
 // belongs to the actual transport and describes only its proxy, not its session.
+// Its TCP connect timeout is capped by routeConnectTimeout.
 func (p *Pool) AcquireRoute(accountID int64, maxConnsHint int32, cfg pluginconfig.Config, route Route) (*http.Client, func(), string, [sha256.Size]byte, error) {
 	if p == nil {
 		return nil, nil, "", [sha256.Size]byte{}, errors.New("传输池尚未初始化")
@@ -158,38 +158,77 @@ func (p *Pool) AcquireRoute(accountID int64, maxConnsHint int32, cfg pluginconfi
 	}
 	// Only connection settings participate here. Request-local cfg is the source
 	// of truth even when Apply has already installed a different global snapshot.
-	settings := [...]int{cfg.DialTimeoutSeconds, cfg.TCPKeepAliveSeconds,
+	// The connect timeout is keyed by its effective value, the one actually built.
+	connectTimeout := routeConnectTimeout(cfg)
+	settings := [...]int{cfg.TCPKeepAliveSeconds,
 		cfg.TLSHandshakeTimeoutSeconds, cfg.MaxIdleConnections,
 		cfg.MaxIdleConnectionsPerHost, cfg.MaxConnectionsPerHost,
 		cfg.IdleHTTPConnectionTimeoutSeconds}
-	key := strconv.FormatInt(accountID, 10) + "|" + route.Key() + fmt.Sprintf("|%v|%t", settings, cfg.EnableHTTP2)
+	key := strconv.FormatInt(accountID, 10) + "|" + route.Key() +
+		fmt.Sprintf("|%s|%v|%t", connectTimeout, settings, cfg.EnableHTTP2)
+	// Explicit acquisitions never repopulate a snapshot retired by Apply.
+	e, release, err := s.acquireEntry(key, true, route.Identity(), func() (*http.Transport, error) {
+		return buildTransportWithConnectTimeout(route.ProxyURL(), maxConnsHint, cfg, connectTimeout)
+	})
+	if err != nil {
+		return nil, nil, "", [sha256.Size]byte{}, err
+	}
+	return e.client, release, route.Key(), e.proxyIdentity, nil
+}
+
+// acquireEntry returns the transport cached under key with one more reference
+// and its idempotent release, building one on a miss. It is the cache policy
+// shared by all acquisitions: a hit is touched and referenced; a miss evicts the
+// least recently used idle entry when the pool-global capacity is reached, then
+// builds and inserts a new entry whose identity describes its actual proxy.
+//
+// guardRetired selects the handling of a snapshot that Apply retired after the
+// caller loaded it. Legacy callers pass false and keep caching into it as they
+// always did. Explicit routes pass true: the request still gets a transport
+// built from its own settings, but it is marked retired instead of repopulating
+// the unreachable cache, so it is not limited by that cache's capacity either.
+func (s *state) acquireEntry(key string, guardRetired bool, identity [sha256.Size]byte,
+	build func() (*http.Transport, error)) (*entry, func(), error) {
 	now := time.Now().UnixNano()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.transports[key]; e != nil {
 		e.lastUsed.Store(now)
 		e.refs.Add(1)
-		return e.client, releaseOnce(e), route.Key(), e.proxyIdentity, nil
+		return e, releaseOnce(e), nil
 	}
+	retired := guardRetired && s.retired
 	// Cache capacity is pool-global policy, not captured connection tuning.
-	if !s.retired && len(s.transports) >= s.cfg.MaxCachedTransports && !s.evictOldestIdleLocked() {
-		return nil, nil, "", [sha256.Size]byte{}, errors.New("连接池缓存已满且当前没有可回收连接")
+	if !retired && len(s.transports) >= s.cfg.MaxCachedTransports && !s.evictOldestIdleLocked() {
+		return nil, nil, errors.New("连接池缓存已满且当前没有可回收连接")
 	}
-	tr, err := buildTransport(route.ProxyURL(), maxConnsHint, cfg)
+	tr, err := build()
 	if err != nil {
-		return nil, nil, "", [sha256.Size]byte{}, err
+		return nil, nil, err
 	}
-	e := &entry{client: &http.Client{Transport: tr}, tr: tr, proxyIdentity: route.Identity()}
-	if s.retired {
-		// Apply may have retired the snapshot after ptr.Load. Let this request
-		// finish with its own settings, but never resurrect the retired cache.
+	e := &entry{client: &http.Client{Transport: tr}, tr: tr, proxyIdentity: identity}
+	if retired {
+		// Let this request finish with its own settings, but never resurrect
+		// the retired cache.
 		e.retired.Store(true)
 	} else {
 		s.transports[key] = e
 	}
 	e.lastUsed.Store(now)
 	e.refs.Add(1)
-	return e.client, releaseOnce(e), route.Key(), e.proxyIdentity, nil
+	return e, releaseOnce(e), nil
+}
+
+// directIdentity is the egress identity of direct (proxy-less) connections.
+var directIdentity = sha256.Sum256([]byte("direct"))
+
+// egressIdentity digests the full proxy URL, including userinfo, or returns
+// directIdentity for nil. The digest never exposes proxy secrets.
+func egressIdentity(proxyURL *url.URL) [sha256.Size]byte {
+	if proxyURL == nil {
+		return directIdentity
+	}
+	return sha256.Sum256([]byte(proxyURL.String()))
 }
 
 // releaseOnce 生成幂等的引用释放闭包（Acquire.func1/.func1.1 @0x100519700）。
@@ -275,8 +314,17 @@ func (p *Pool) Probe(ctx context.Context, cfg pluginconfig.Config) error {
 // 抖动或等待长推理响应头时误杀整条 H2 连接。保持 ReadIdleTimeout=0 关闭主动
 // PING，由 TCP KeepAlive 与请求超时兜底。
 func buildTransport(proxyURL *url.URL, maxConnsHint int32, cfg pluginconfig.Config) (*http.Transport, error) {
+	return buildTransportWithConnectTimeout(proxyURL, maxConnsHint, cfg,
+		time.Duration(cfg.DialTimeoutSeconds)*time.Second)
+}
+
+// buildTransportWithConnectTimeout is buildTransport with an explicit TCP connect
+// timeout for its net.Dialer, which also dials SOCKS proxies. Every other
+// setting, including the TLS handshake timeout, still comes from cfg.
+func buildTransportWithConnectTimeout(proxyURL *url.URL, maxConnsHint int32, cfg pluginconfig.Config,
+	connectTimeout time.Duration) (*http.Transport, error) {
 	dialer := &net.Dialer{
-		Timeout:   time.Duration(cfg.DialTimeoutSeconds) * time.Second,
+		Timeout:   connectTimeout,
 		KeepAlive: time.Duration(cfg.TCPKeepAliveSeconds) * time.Second,
 	}
 	perHostCap := cfg.MaxConnectionsPerHost

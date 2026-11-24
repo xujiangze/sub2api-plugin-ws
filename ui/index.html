@@ -9,7 +9,7 @@
 <body>
   <main class="card">
     <h1>OpenAI OAuth WS + SSE 加速器</h1>
-    <p class="hint">只处理 OpenAI OAuth 账号的流式 Responses；其他平台或认证类型（如 API Key）的请求不会进入本插件。账号分组、Codex 指纹、订阅档位、调度参数和其他自动代理策略仍位于“OpenAI OAuth 出站传输”插件；下方 Plus 代理池仅控制符合条件的已分配账号的出口。</p>
+    <p class="hint">只处理 OpenAI OAuth 账号的流式 Responses；其他平台或认证类型（如 API Key）的请求不会进入本插件。账号分组、Codex 指纹、订阅档位、调度参数和其他自动代理策略仍位于“OpenAI OAuth 出站传输”插件；下方 Plus 代理池仅控制符合 Plus 条件的请求出口。</p>
     <form id="config-form">
       <section>
         <h2>传输加速</h2>
@@ -44,8 +44,9 @@
       </section>
       <section id="plus-proxy-section" aria-labelledby="plus-proxy-heading">
         <h2 id="plus-proxy-heading">Plus 专属代理池</h2>
-        <p class="hint">仅当请求账号使用 access-token，且可信订阅档位精确为 plus 时，才会使用已分配的代理池。Pro / Team / Business / Enterprise / free / unknown 均跳过；账号分配本身不能把账号标记为 Plus，也不修改宿主账号策略。</p>
-        <p class="hint">没有默认池。未分配或不符合条件的账号仍按上方全局代理模式处理。新会话优先选择活跃请求最少的节点，再按绑定会话数最少选择；同一会话保持节点粘性，不逐请求轮换。</p>
+        <p class="hint">仅当请求所用 OAuth access-token 的订阅档位精确为 plus 时才使用代理池，Pro / Team / Business / Enterprise / free / unknown 均跳过；账号分配优先于默认池。账号分配或默认池都不能把账号标记为 Plus，也不修改宿主账号策略。</p>
+        <p class="hint">既无账号分配也无默认池的账号，以及不符合条件的请求，仍按上方全局代理模式处理。新会话优先选择活跃请求最少的健康节点（近期连接失败的节点会暂停一段时间），再按绑定会话数最少选择；同一会话保持节点粘性，不逐请求轮换。</p>
+        <p class="hint">节点连续失败、被移除或插件重启时，会话会改用其他节点，出口 IP 可能变化。请求尚未发出时，插件会自动改用其他节点重试（每次请求最多尝试 3 个节点）；仅当尝试过的节点都失败时才返回错误（宿主随后可能切换账号）。</p>
         <p class="hint">当前宿主没有受支持的账号列表桥接，请从宿主后台复制数字账号 ID，不能在此查询或修改账号档位。代理 URL 可能包含凭据，请勿分享配置或截图。</p>
         <div class="editor-heading">
           <h3>代理池</h3>
@@ -54,13 +55,19 @@
         <p id="plus-proxy-pools-empty" class="empty-state">尚未配置代理池，现有全局代理行为不变。</p>
         <div id="plus-proxy-pools" class="editor-list"></div>
         <p id="plus-proxy-limits" class="hint">最多 32 个池，每池 1–128 个节点，合计最多 1,024 个；池 ID 为 1–64 位字母、数字、点、下划线或连字符，以字母或数字开头，区分大小写。URL 支持 http / https / socks5 / socks5h；仅允许主机、端口、可选凭据及末尾 /，不允许查询参数或片段。保存时会规范化并去重。</p>
+        <label class="default-pool">默认代理池（所有 Plus 账号）
+          <select id="plus-proxy-default-pool" aria-describedby="plus-proxy-default-pool-hint status">
+            <option value="" selected>不使用默认池（仅按账号分配）</option>
+          </select>
+        </label>
+        <p id="plus-proxy-default-pool-hint" class="hint">默认关闭。设置后，没有账号分配的账号在请求符合上述 Plus 条件时使用此池。</p>
         <div class="editor-heading">
           <h3>账号分配</h3>
           <button id="plus-proxy-add-account" type="button" class="secondary">添加账号分配</button>
         </div>
         <p id="plus-proxy-accounts-empty" class="empty-state">尚未分配账号；创建代理池不会自动分配账号。</p>
         <div id="plus-proxy-accounts" class="editor-list"></div>
-        <p class="hint">每个账号 ID 最多分配一个池，最多 1,024 个账号分配。为避免浏览器精度丢失，本页仅接受不超过 9,007,199,254,740,991 的账号 ID。移除分配后，该账号恢复全局代理规则。移除代理池前请先移除或更改引用它的分配；修改池 ID 会同步更新本页对应分配。</p>
+        <p class="hint">每个账号 ID 最多分配一个池，最多 1,024 个账号分配。为避免浏览器精度丢失，本页仅接受不超过 9,007,199,254,740,991 的账号 ID。移除分配后，该账号改用默认池；未设置默认池时恢复全局代理规则。移除代理池前请先移除或更改引用它的分配；若它是默认池，请先更改默认池。修改池 ID 会同步更新本页对应分配与默认池选择。</p>
       </section>
       <section>
         <h2>请求时区绑定</h2>

@@ -5,6 +5,7 @@
 //     元数据（darwin-arm64 @0x100c6b758，size=0xa8），属精确还原；
 //   - 校验规则与错误文案取自 Config.Validate 反汇编（@0x100513200）；
 //   - rawConfig 的指针字段布局取自 applyRaw（@0x100513000）的逐槽位读写。
+//
 // 证据细节见 docs/pluginconfig-analysis.md。
 package pluginconfig
 
@@ -30,26 +31,26 @@ type Config struct {
 	WebSocketEnabled             bool `json:"websocket_enabled"`                // +0x00
 	HTTPFallbackBeforeFirstEvent bool `json:"http_fallback_before_first_event"` // +0x01
 
-	DialTimeoutSeconds          int `json:"dial_timeout_seconds"`             // +0x08
-	FirstEventTimeoutSeconds    int `json:"first_event_timeout_seconds"`      // +0x10
-	EventReadTimeoutSeconds     int `json:"event_read_timeout_seconds"`       // +0x18
-	IdleWebSocketTimeoutSeconds int `json:"idle_websocket_timeout_seconds"`   // +0x20
-	MaxIdleWebSocketsPerAccount int `json:"max_idle_websockets_per_account"`  // +0x28
-	MaxWebSocketMessageBytes    int64 `json:"max_websocket_message_bytes"`  // +0x30
-	MaxRequestBodyBytes         int64 `json:"max_request_body_bytes"`      // +0x38
+	DialTimeoutSeconds          int   `json:"dial_timeout_seconds"`            // +0x08
+	FirstEventTimeoutSeconds    int   `json:"first_event_timeout_seconds"`     // +0x10
+	EventReadTimeoutSeconds     int   `json:"event_read_timeout_seconds"`      // +0x18
+	IdleWebSocketTimeoutSeconds int   `json:"idle_websocket_timeout_seconds"`  // +0x20
+	MaxIdleWebSocketsPerAccount int   `json:"max_idle_websockets_per_account"` // +0x28
+	MaxWebSocketMessageBytes    int64 `json:"max_websocket_message_bytes"`     // +0x30
+	MaxRequestBodyBytes         int64 `json:"max_request_body_bytes"`          // +0x38
 
-	MaxCachedTransports         int `json:"max_cached_transports"`            // +0x40
-	MaxIdleConnections          int `json:"max_idle_connections"`             // +0x48
-	MaxIdleConnectionsPerHost   int `json:"max_idle_connections_per_host"`    // +0x50
-	MaxConnectionsPerHost       int `json:"max_connections_per_host"`         // +0x58
-	IdleHTTPConnectionTimeoutSeconds int `json:"idle_http_connection_timeout_seconds"` // +0x60
-	TLSHandshakeTimeoutSeconds  int `json:"tls_handshake_timeout_seconds"`    // +0x68
-	TCPKeepAliveSeconds         int `json:"tcp_keep_alive_seconds"`           // +0x70
-	EnableHTTP2                 bool `json:"enable_http2"`                    // +0x78
+	MaxCachedTransports              int  `json:"max_cached_transports"`                // +0x40
+	MaxIdleConnections               int  `json:"max_idle_connections"`                 // +0x48
+	MaxIdleConnectionsPerHost        int  `json:"max_idle_connections_per_host"`        // +0x50
+	MaxConnectionsPerHost            int  `json:"max_connections_per_host"`             // +0x58
+	IdleHTTPConnectionTimeoutSeconds int  `json:"idle_http_connection_timeout_seconds"` // +0x60
+	TLSHandshakeTimeoutSeconds       int  `json:"tls_handshake_timeout_seconds"`        // +0x68
+	TCPKeepAliveSeconds              int  `json:"tcp_keep_alive_seconds"`               // +0x70
+	EnableHTTP2                      bool `json:"enable_http2"`                         // +0x78
 
-	ProxyMode     string            `json:"proxy_mode"`       // +0x80
-	FixedProxyURL string            `json:"fixed_proxy_url"`  // +0x90
-	ExtraHeaders  map[string]string `json:"extra_headers"`    // +0xa0
+	ProxyMode     string            `json:"proxy_mode"`      // +0x80
+	FixedProxyURL string            `json:"fixed_proxy_url"` // +0x90
+	ExtraHeaders  map[string]string `json:"extra_headers"`   // +0xa0
 
 	// 以下为 v0.3.0 本分支扩展（ADR-0001），不属于原版二进制布局：
 	// 账号级 WS 开关在插件层实现，见 eligibleForWebSocket 的调用方。
@@ -64,42 +65,45 @@ type Config struct {
 	// 仅对 gpt-6.2-sol、gpt-6.2-astra 的已知默认指令全文启用缓存修复，默认关闭。
 	GPT62CacheDefaultInstructions bool `json:"gpt62_cache_default_instructions"`
 
-	// Plus 代理池仅声明节点与账号分配，不改变账号的订阅档位或全局代理规则。
-	PlusProxyPools    []PlusProxyPool    `json:"plus_proxy_pools"`
-	PlusProxyAccounts []PlusProxyAccount `json:"plus_proxy_accounts"`
+	// Plus 代理池仅声明节点、账号分配与可选默认池（默认不启用），不改变账号的
+	// 订阅档位或全局代理规则；是否使用池仍由请求的 Plus 资格决定。
+	PlusProxyPools         []PlusProxyPool    `json:"plus_proxy_pools"`
+	PlusProxyAccounts      []PlusProxyAccount `json:"plus_proxy_accounts"`
+	PlusProxyDefaultPoolID string             `json:"plus_proxy_default_pool_id"` // 空 = 不使用默认池；否则未显式分配的账号使用该池
 }
 
 // rawConfig 全部为指针字段：nil 表示用户未设置，用于区分"未出现"与"零值"。
 type rawConfig struct {
-	WebSocketEnabled             *bool   `json:"websocket_enabled"`
-	HTTPFallbackBeforeFirstEvent *bool   `json:"http_fallback_before_first_event"`
-	DialTimeoutSeconds           *int    `json:"dial_timeout_seconds"`
-	FirstEventTimeoutSeconds     *int    `json:"first_event_timeout_seconds"`
-	EventReadTimeoutSeconds      *int    `json:"event_read_timeout_seconds"`
-	IdleWebSocketTimeoutSeconds  *int    `json:"idle_websocket_timeout_seconds"`
-	MaxIdleWebSocketsPerAccount  *int    `json:"max_idle_websockets_per_account"`
-	MaxWebSocketMessageBytes     *int64  `json:"max_websocket_message_bytes"`
-	MaxRequestBodyBytes          *int64  `json:"max_request_body_bytes"`
-	MaxCachedTransports          *int    `json:"max_cached_transports"`
-	MaxIdleConnections           *int    `json:"max_idle_connections"`
-	MaxIdleConnectionsPerHost    *int    `json:"max_idle_connections_per_host"`
-	MaxConnectionsPerHost        *int    `json:"max_connections_per_host"`
-	IdleHTTPConnectionTimeoutSeconds *int `json:"idle_http_connection_timeout_seconds"`
-	TLSHandshakeTimeoutSeconds   *int    `json:"tls_handshake_timeout_seconds"`
-	TCPKeepAliveSeconds          *int    `json:"tcp_keep_alive_seconds"`
-	EnableHTTP2                  *bool   `json:"enable_http2"`
-	ProxyMode                    *string `json:"proxy_mode"`
-	FixedProxyURL                *string `json:"fixed_proxy_url"`
-	ExtraHeaders                 map[string]string `json:"extra_headers"`
-	WebSocketScope               *string `json:"websocket_scope"`
-	WebSocketAccounts            []int64 `json:"websocket_accounts"`
-	RequestTimezoneMode          *string  `json:"request_timezone_mode"`
-	FixedRequestTimezone         *string  `json:"fixed_request_timezone"`
-	RequestTimezoneProbeURLs     []string `json:"request_timezone_probe_urls"`
-	GPT62CacheDefaultInstructions *bool   `json:"gpt62_cache_default_instructions"`
+	WebSocketEnabled                 *bool             `json:"websocket_enabled"`
+	HTTPFallbackBeforeFirstEvent     *bool             `json:"http_fallback_before_first_event"`
+	DialTimeoutSeconds               *int              `json:"dial_timeout_seconds"`
+	FirstEventTimeoutSeconds         *int              `json:"first_event_timeout_seconds"`
+	EventReadTimeoutSeconds          *int              `json:"event_read_timeout_seconds"`
+	IdleWebSocketTimeoutSeconds      *int              `json:"idle_websocket_timeout_seconds"`
+	MaxIdleWebSocketsPerAccount      *int              `json:"max_idle_websockets_per_account"`
+	MaxWebSocketMessageBytes         *int64            `json:"max_websocket_message_bytes"`
+	MaxRequestBodyBytes              *int64            `json:"max_request_body_bytes"`
+	MaxCachedTransports              *int              `json:"max_cached_transports"`
+	MaxIdleConnections               *int              `json:"max_idle_connections"`
+	MaxIdleConnectionsPerHost        *int              `json:"max_idle_connections_per_host"`
+	MaxConnectionsPerHost            *int              `json:"max_connections_per_host"`
+	IdleHTTPConnectionTimeoutSeconds *int              `json:"idle_http_connection_timeout_seconds"`
+	TLSHandshakeTimeoutSeconds       *int              `json:"tls_handshake_timeout_seconds"`
+	TCPKeepAliveSeconds              *int              `json:"tcp_keep_alive_seconds"`
+	EnableHTTP2                      *bool             `json:"enable_http2"`
+	ProxyMode                        *string           `json:"proxy_mode"`
+	FixedProxyURL                    *string           `json:"fixed_proxy_url"`
+	ExtraHeaders                     map[string]string `json:"extra_headers"`
+	WebSocketScope                   *string           `json:"websocket_scope"`
+	WebSocketAccounts                []int64           `json:"websocket_accounts"`
+	RequestTimezoneMode              *string           `json:"request_timezone_mode"`
+	FixedRequestTimezone             *string           `json:"fixed_request_timezone"`
+	RequestTimezoneProbeURLs         []string          `json:"request_timezone_probe_urls"`
+	GPT62CacheDefaultInstructions    *bool             `json:"gpt62_cache_default_instructions"`
 
-	PlusProxyPools    []PlusProxyPool    `json:"plus_proxy_pools"`
-	PlusProxyAccounts []PlusProxyAccount `json:"plus_proxy_accounts"`
+	PlusProxyPools         []PlusProxyPool    `json:"plus_proxy_pools"`
+	PlusProxyAccounts      []PlusProxyAccount `json:"plus_proxy_accounts"`
+	PlusProxyDefaultPoolID *string            `json:"plus_proxy_default_pool_id"`
 }
 
 // Default 返回默认配置。
@@ -140,6 +144,7 @@ func Default() Config {
 		GPT62CacheDefaultInstructions:    false,
 		PlusProxyPools:                   []PlusProxyPool{},
 		PlusProxyAccounts:                []PlusProxyAccount{},
+		PlusProxyDefaultPoolID:           "",
 	}
 }
 
@@ -271,6 +276,9 @@ func applyRaw(cfg *Config, raw *rawConfig) {
 		for i := range cfg.PlusProxyAccounts {
 			cfg.PlusProxyAccounts[i].PoolID = strings.TrimSpace(cfg.PlusProxyAccounts[i].PoolID)
 		}
+	}
+	if raw.PlusProxyDefaultPoolID != nil {
+		cfg.PlusProxyDefaultPoolID = strings.TrimSpace(*raw.PlusProxyDefaultPoolID)
 	}
 }
 

@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "local.sub2api.openai-ws-sse-accelerator",
   "name": "Sub2API OpenAI OAuth WS + SSE 加速器",
-  "version": "0.4.2",
-  "description": "将 OpenAI OAuth 流式 Responses 请求转换为上游 WebSocket v2，并将 SSE 前置元数据事件立即透传；API Key 流程不受影响。v0.4.2：新增默认不启用的 Plus 专属代理池，账号可选择一个池，新 session 按最小活跃请求负载选择节点并固定出口；Pro/Team/Business/Enterprise/Free/未知套餐不生效。WS、HTTP、首事件回退使用同一路径，完整代理凭据与会话隔离连接、时区和指令缓存。保留 v0.4.1 GPT-6.2 默认指令缓存兼容开关（默认关闭）及 v0.4.0 时区绑定、取消 H2 主动 PING 与精准 RequestSent。",
+  "version": "0.4.3",
+  "description": "将 OpenAI OAuth 流式 Responses 请求转换为上游 WebSocket v2，并将 SSE 前置元数据事件立即透传；API Key 流程不受影响。v0.4.3：Plus 代理池节点在请求发出前失败时于插件内换节点重试（最多 3 个节点）并暂停故障节点，绑定满时淘汰空闲绑定而不拒绝请求，节点移除或插件重启时会话改用其他节点；新增默认不启用的「所有 Plus 账号默认池」；Plus 会话 WS 空闲上限恢复按会话计算。仅 Plus 套餐生效，Pro/Team/Business/Enterprise/Free/未知套餐沿用原代理。保留 v0.4.1 GPT-6.2 默认指令缓存兼容开关（默认关闭）及 v0.4.0 时区绑定、取消 H2 主动 PING 与精准 RequestSent。",
   "author": "Sub2API",
   "requires": {
     "plugin_protocol": 1,

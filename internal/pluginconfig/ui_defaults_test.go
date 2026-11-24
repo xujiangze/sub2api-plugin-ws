@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -115,8 +117,8 @@ func TestUITimezoneListMatchesBackendCatalog(t *testing.T) {
 	}
 }
 
-// Plus 代理池没有默认池或默认账号分配。空宿主配置加载时编辑器保持空白，
-// eligibility 文案必须明确，避免把本地账号分配误当成宿主订阅策略。
+// Plus 代理池没有默认账号分配，默认池默认关闭。空宿主配置加载时编辑器保持空白，
+// eligibility 文案必须明确，避免把本地账号分配或默认池误当成宿主订阅策略。
 func TestUIPlusProxyPoolEmptyDefaultsAndEligibility(t *testing.T) {
 	page, err := os.ReadFile("../../ui/index.html")
 	if err != nil {
@@ -127,17 +129,19 @@ func TestUIPlusProxyPoolEmptyDefaultsAndEligibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids := map[string]*html.Node{}
+	var order []string
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode && attr(n, "id") != "" {
 			ids[attr(n, "id")] = n
+			order = append(order, attr(n, "id"))
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
 			walk(c)
 		}
 	}
 	walk(doc)
-	for _, id := range []string{"plus-proxy-section", "plus-proxy-pools", "plus-proxy-accounts", "plus-proxy-add-pool", "plus-proxy-add-account"} {
+	for _, id := range []string{"plus-proxy-section", "plus-proxy-pools", "plus-proxy-accounts", "plus-proxy-add-pool", "plus-proxy-add-account", "plus-proxy-default-pool"} {
 		if ids[id] == nil {
 			t.Errorf("missing Plus proxy editor element %s", id)
 		}
@@ -147,44 +151,82 @@ func TestUIPlusProxyPoolEmptyDefaultsAndEligibility(t *testing.T) {
 			t.Errorf("%s must have no implicit pool or account rows", id)
 		}
 	}
-	for _, hint := range []string{"access-token", "精确为 plus", "Pro", "Team", "Business", "Enterprise", "free", "unknown", "不能", "活跃请求", "绑定会话", "粘性", "全局代理", "账号 ID", "不修改宿主"} {
-		if !strings.Contains(string(page), hint) {
+	if sel := ids["plus-proxy-default-pool"]; sel != nil {
+		if sel.Data != "select" || hasAttr(sel, "name") {
+			t.Error("the default pool must be an unnamed select, serialized only by app.js")
+		}
+		if selectedOption(sel) != "" {
+			t.Error("the default pool must be off by default")
+		}
+		if sel.Parent == nil || sel.Parent.Data != "label" || !strings.Contains(textContent(sel.Parent), "默认代理池（所有 Plus 账号）") {
+			t.Error("the default pool select must be labelled 默认代理池（所有 Plus 账号）")
+		}
+		if pools, def, accounts := slices.Index(order, "plus-proxy-pools"), slices.Index(order, "plus-proxy-default-pool"), slices.Index(order, "plus-proxy-add-account"); !(pools < def && def < accounts) {
+			t.Error("the default pool select must sit between the pool list and the account assignments")
+		}
+	}
+	var section strings.Builder
+	var collect func(*html.Node)
+	collect = func(n *html.Node) {
+		if n.Type == html.TextNode {
+			section.WriteString(n.Data)
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			collect(c)
+		}
+	}
+	if n := ids["plus-proxy-section"]; n != nil {
+		collect(n)
+	}
+	for _, hint := range []string{"access-token", "精确为 plus", "Pro", "Team", "Business", "Enterprise", "free", "unknown", "不能", "活跃请求", "绑定会话", "粘性", "全局代理", "账号 ID", "不修改宿主",
+		"优先于默认池", "暂停", "出口 IP", "自动改用", "切换账号", "先更改默认池"} {
+		if !strings.Contains(section.String(), hint) {
 			t.Errorf("Plus proxy eligibility/help text must explain %q", hint)
 		}
 	}
 }
 
-// Exercise the public load/edit/click-save seam without an account-list or
-// account-policy bridge. Node is required: missing UI coverage must not be green.
-func TestUIPlusProxyPoolRoundTripAndValidation(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatal("Plus proxy UI behavior tests require Node.js")
-	}
-	controls, err := json.Marshal(gpt62CacheUIControls(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	const script = `
+// plusProxyUIHarness loads ui/assets/app.js in a Node VM with a minimal DOM.
+// Selects behave like a browser: a value matching no option selects nothing,
+// and replacing the options resets the selection, so the app must restore it.
+const plusProxyUIHarness = `
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync(process.argv[1], 'utf8');
+const appSource = fs.readFileSync(process.argv[1], 'utf8');
 const defaults = JSON.parse(process.argv[2]);
 class Element {
   constructor(tag) {
     this.tag = tag; this.children = []; this.parent = null; this.listeners = {};
-    this.style = {}; this.attributes = {}; this.value = ''; this.text = '';
+    this.style = {}; this.attributes = {}; this.text = ''; this.raw = '';
+  }
+  get value() {
+    if (this.tag !== 'select') return this.raw;
+    const option = this.children.find((child) => child.selected);
+    return option ? option.value : '';
+  }
+  set value(value) {
+    if (this.tag !== 'select') { this.raw = String(value); return; }
+    for (const option of this.children) option.selected = false;
+    const option = this.children.find((child) => child.value === String(value));
+    if (option) option.selected = true;
   }
   set textContent(value) { this.text = String(value); this.children = []; }
   get textContent() { return this.text + this.children.map((child) => child.textContent).join(''); }
   set innerHTML(_) { throw new Error('dynamic HTML must not be used'); }
   appendChild(child) {
-    if (child.tag === 'fragment') { for (const item of child.children) this.appendChild(item); }
+    if (child.tag === 'fragment') { for (const item of [...child.children]) this.appendChild(item); }
     else { child.parent = this; this.children.push(child); }
     return child;
   }
-  replaceChildren(...children) { this.children = []; for (const child of children) this.appendChild(child); }
+  replaceChildren(...children) {
+    this.children = [];
+    for (const child of children) this.appendChild(child);
+    if (this.tag === 'select') {
+      for (const option of this.children) option.selected = false;
+      if (this.children.length) this.children[0].selected = true;
+    }
+  }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); }
   addEventListener(event, handler) { this.listeners[event] = handler; }
   setAttribute(key, value) { this.attributes[key] = value; }
@@ -206,11 +248,12 @@ const poolName = '显示名称（可选，最多 128 个字符）';
 const poolURLs = '代理 URL（每行一个，必填）';
 const accountID = '宿主账号 ID（正整数）';
 const accountPool = '分配代理池';
-async function ui(initial = {}, response) {
+async function ui(initial = {}, response, source = appSource) {
   const nodes = Object.fromEntries(['status', 'fixed-proxy-row', 'ws-accounts-row', 'ws-accounts-label',
     'fixed-timezone-row', 'timezone-probe-urls-row', 'iana-timezones', 'save', 'test',
     'plus-proxy-pools', 'plus-proxy-accounts', 'plus-proxy-add-pool', 'plus-proxy-add-account',
     'plus-proxy-pools-empty', 'plus-proxy-accounts-empty'].map((id) => [id, new Element('div')]));
+  nodes['plus-proxy-default-pool'] = new Element('select');
   const elements = Object.fromEntries(Object.entries(defaults).map(([name, item]) =>
     [name, Object.assign(new Element('input'), item)]));
   const form = Object.assign(new Element('form'), { elements }, elements);
@@ -246,15 +289,9 @@ async function ui(initial = {}, response) {
     nodes, form, payloads, tags,
     pools: () => nodes['plus-proxy-pools'].children,
     accounts: () => nodes['plus-proxy-accounts'].children,
+    defaultPool: () => nodes['plus-proxy-default-pool'],
     save: () => nodes.save.fire('click'),
     status: () => nodes.status.textContent
-  };
-}
-function base() {
-  return {
-    max_cached_transports: 777,
-    plus_proxy_pools: [{ id: 'west', name: '<img src=x onerror=alert(1)>', proxy_urls: ['http://user:secret@west.example:8080', 'socks5h://west.example:1080'] }],
-    plus_proxy_accounts: [{ account_id: 42, pool_id: 'west' }]
   };
 }
 function remove(row, label) {
@@ -262,7 +299,41 @@ function remove(row, label) {
   assert.ok(button, 'missing remove control');
   return button.fire('click');
 }
-(async () => {
+`
+
+// runPlusProxyUIScenario runs a scenario after plusProxyUIHarness and returns
+// its stdout. Node is required: missing UI coverage must not be green.
+func runPlusProxyUIScenario(t *testing.T, scenario string) []byte {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal("Plus proxy UI behavior tests require Node.js")
+	}
+	controls, err := json.Marshal(gpt62CacheUIControls(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := plusProxyUIHarness + "(async () => {\n" + scenario + "\n})().catch((error) => { console.error(error); process.exitCode = 1; });\n"
+	cmd := exec.Command(node, "-e", script, "../../ui/assets/app.js", string(controls))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("Plus proxy UI scenario failed: %v\n%s%s", err, stderr.Bytes(), stdout.Bytes())
+	}
+	return stdout.Bytes()
+}
+
+// Exercise the public load/edit/click-save seam without an account-list or
+// account-policy bridge.
+func TestUIPlusProxyPoolRoundTripAndValidation(t *testing.T) {
+	runPlusProxyUIScenario(t, `
+function base() {
+  return {
+    max_cached_transports: 777,
+    plus_proxy_pools: [{ id: 'west', name: '<img src=x onerror=alert(1)>', proxy_urls: ['http://user:secret@west.example:8080', 'socks5h://west.example:1080'] }],
+    plus_proxy_accounts: [{ account_id: 42, pool_id: 'west' }]
+  };
+}
   const empty = await ui({ max_cached_transports: 777 });
   assert.equal(empty.pools().length, 0);
   assert.equal(empty.accounts().length, 0);
@@ -355,11 +426,220 @@ function remove(row, label) {
   await normalized.save();
   assert.deepEqual(normalized.payloads[1].plus_proxy_pools, [{ id: 'west', name: 'Normalized', proxy_urls: ['http://canonical.example'] }]);
   assert.deepEqual(normalized.payloads[1].plus_proxy_accounts, [{ account_id: 42, pool_id: 'west' }]);
-})().catch((error) => { console.error(error); process.exitCode = 1; });
-`
-	cmd := exec.Command(node, "-e", script, "../../ui/assets/app.js", string(controls))
-	if output, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Plus proxy UI load/edit/save behavior failed: %v\n%s", err, output)
+`)
+}
+
+// The default pool is a single unnamed select keyed by stable pool editor keys.
+// Every accepted payload is re-parsed by the backend, whose unknown-field check
+// proves the select never leaks into FormData as a stray top-level field.
+func TestUIPlusProxyDefaultPool(t *testing.T) {
+	stdout := runPlusProxyUIScenario(t, `
+const accepted = [];
+const pick = (select, text) => {
+  const option = select.children.find((item) => item.textContent === text);
+  assert.ok(option, 'missing option: ' + text);
+  select.value = option.value;
+  select.fire('change');
+};
+const labels = (select) => select.children.map((option) => option.textContent);
+const poolRow = (page, id) => page.pools().find((row) => field(row, poolID).value.trim() === id);
+const config = () => ({
+  max_cached_transports: 777,
+  plus_proxy_pools: [
+    { id: 'west', name: 'West', proxy_urls: ['http://west.example:8080'] },
+    { id: 'east', name: '', proxy_urls: ['http://east.example:8080'] }
+  ],
+  plus_proxy_accounts: [{ account_id: 42, pool_id: 'west' }],
+  plus_proxy_default_pool_id: 'east'
+});
+
+const empty = await ui({});
+assert.deepEqual(labels(empty.defaultPool()), ['不使用默认池（仅按账号分配）']);
+assert.equal(empty.defaultPool().value, '');
+assert.equal(empty.defaultPool().disabled, true, 'without pools there is nothing to select');
+await empty.save();
+assert.equal(empty.payloads[0].plus_proxy_default_pool_id, '');
+accepted.push(empty.payloads[0]);
+
+const page = await ui(config());
+const select = page.defaultPool();
+assert.equal(select.disabled, false);
+assert.deepEqual(labels(select), ['不使用默认池（仅按账号分配）', 'West · west', 'east']);
+assert.deepEqual(labels(select).slice(1), labels(field(page.accounts()[0], accountPool)).slice(1),
+  'default and assignment selects must label pools identically');
+assert.equal(select.children.find((option) => option.selected).textContent, 'east');
+assert.ok(!select.children.some((option) => option.value === 'east' || option.value === 'west'),
+  'options must be keyed by stable editor keys, not mutable pool IDs');
+await page.save();
+assert.equal(page.payloads[0].plus_proxy_default_pool_id, 'east');
+assert.deepEqual(page.payloads[0].plus_proxy_accounts, [{ account_id: 42, pool_id: 'west' }]);
+accepted.push(page.payloads[0]);
+
+const eastID = field(poolRow(page, 'east'), poolID);
+eastID.value = ' east-2 '; eastID.fire('input');
+assert.equal(select.children.find((option) => option.selected).textContent, 'east-2', 'rename must keep the default selected');
+await page.save();
+assert.equal(page.payloads[1].plus_proxy_default_pool_id, 'east-2');
+accepted.push(page.payloads[1]);
+
+const guarded = await ui(config());
+remove(poolRow(guarded, 'east'), '移除代理池');
+assert.equal(guarded.pools().length, 2, 'the default pool must not be removed silently');
+assert.ok(guarded.status().includes('默认池'), guarded.status());
+assert.equal(guarded.defaultPool().focused, true);
+assert.equal(guarded.defaultPool().children.find((option) => option.selected).textContent, 'east');
+pick(guarded.defaultPool(), 'West · west');
+remove(poolRow(guarded, 'east'), '移除代理池');
+assert.equal(guarded.pools().length, 1, 'a pool that is no longer the default can be removed');
+remove(guarded.accounts()[0], '移除账号分配');
+assert.ok(guarded.status().includes('默认池'), 'removed assignments fall back to the default pool: ' + guarded.status());
+remove(guarded.pools()[0], '移除代理池');
+assert.equal(guarded.pools().length, 1, 'the default pool stays protected without assignments');
+pick(guarded.defaultPool(), '不使用默认池（仅按账号分配）');
+remove(guarded.pools()[0], '移除代理池');
+assert.equal(guarded.pools().length, 0);
+assert.equal(guarded.defaultPool().disabled, true);
+await guarded.save();
+assert.deepEqual(guarded.payloads[0].plus_proxy_pools, []);
+assert.equal(guarded.payloads[0].plus_proxy_default_pool_id, '');
+accepted.push(guarded.payloads[0]);
+
+const global = await ui(Object.assign(config(), { plus_proxy_default_pool_id: '' }));
+remove(global.accounts()[0], '移除账号分配');
+assert.ok(global.status().includes('全局代理'), global.status());
+
+const orphanConfig = config(); orphanConfig.plus_proxy_default_pool_id = 'ghost';
+const orphan = await ui(orphanConfig);
+assert.ok(labels(orphan.defaultPool()).includes('未找到代理池：ghost'));
+assert.equal(orphan.defaultPool().children.find((option) => option.selected).textContent, '未找到代理池：ghost');
+await orphan.save();
+assert.equal(orphan.payloads.length, 0, 'an orphaned default pool must block saving');
+assert.ok(orphan.status().includes('默认'), orphan.status());
+assert.equal(orphan.defaultPool().attributes['aria-invalid'], 'true');
+const westName = field(poolRow(orphan, 'west'), poolName);
+westName.value = 'West 2'; westName.fire('input');
+assert.equal(orphan.defaultPool().children.find((option) => option.selected).textContent, '未找到代理池：ghost',
+  'editing pools must not silently clear an orphaned default');
+pick(orphan.defaultPool(), 'West 2 · west');
+assert.ok(!labels(orphan.defaultPool()).some((label) => label.includes('ghost')));
+assert.equal(orphan.defaultPool().attributes['aria-invalid'], undefined);
+await orphan.save();
+assert.equal(orphan.payloads[0].plus_proxy_default_pool_id, 'west');
+accepted.push(orphan.payloads[0]);
+
+const lonely = await ui({ plus_proxy_default_pool_id: 'ghost' });
+assert.equal(lonely.defaultPool().disabled, false, 'an orphaned default must stay editable');
+await lonely.save();
+assert.equal(lonely.payloads.length, 0);
+pick(lonely.defaultPool(), '不使用默认池（仅按账号分配）');
+assert.equal(lonely.defaultPool().disabled, true);
+await lonely.save();
+assert.equal(lonely.payloads[0].plus_proxy_default_pool_id, '');
+accepted.push(lonely.payloads[0]);
+
+const legacyConfig = config(); delete legacyConfig.plus_proxy_default_pool_id;
+const legacy = await ui(legacyConfig);
+assert.equal(legacy.defaultPool().value, '');
+await legacy.save();
+assert.equal(legacy.payloads[0].plus_proxy_default_pool_id, '', 'a missing field must save as no default pool');
+accepted.push(legacy.payloads[0]);
+
+const normalized = await ui(config(), (data) => ({ normalized_config: Object.assign({}, data, {
+  plus_proxy_pools: [{ id: 'west', name: 'West', proxy_urls: ['http://west.example:8080'] }, { id: 'east', name: 'Renamed', proxy_urls: ['http://east.example:8080'] }]
+}) }));
+await normalized.save();
+assert.equal(normalized.defaultPool().children.find((option) => option.selected).textContent, 'Renamed · east',
+  'the saved default must be reselected after the host returns normalized config');
+await normalized.save();
+assert.equal(normalized.payloads[1].plus_proxy_default_pool_id, 'east');
+accepted.push(normalized.payloads[1]);
+
+for (const payload of accepted) {
+  for (const key of Object.keys(payload)) assert.ok(!key.startsWith('plus-'), 'stray editor field: ' + key);
+}
+process.stdout.write(JSON.stringify(accepted));
+`)
+	var payloads []json.RawMessage
+	if err := json.Unmarshal(stdout, &payloads); err != nil {
+		t.Fatalf("decode accepted UI payloads: %v\n%s", err, stdout)
+	}
+	want := []string{"", "east", "east-2", "", "west", "", "", "east"}
+	if len(payloads) != len(want) {
+		t.Fatalf("got %d accepted UI payloads, want %d", len(payloads), len(want))
+	}
+	for i, payload := range payloads {
+		cfg, _, err := Parse(payload)
+		if err != nil {
+			t.Fatalf("UI payload %d rejected by the backend: %v\n%s", i, err, payload)
+		}
+		if cfg.PlusProxyDefaultPoolID != want[i] {
+			t.Errorf("UI payload %d default pool = %q, want %q", i, cfg.PlusProxyDefaultPoolID, want[i])
+		}
+	}
+}
+
+// JS validation messages must quote the enforced plusLimits, never stale copies.
+func TestUIPlusProxyLimitMessagesUsePlusLimits(t *testing.T) {
+	runPlusProxyUIScenario(t, `
+const declaration = /const plusLimits = \{[^}]*\};/;
+assert.ok(declaration.test(appSource), 'plusLimits declaration not found');
+const pool = (id, urls) => ({ id, proxy_urls: urls });
+const hosts = (prefix, count) => Array.from({ length: count }, (_, i) => 'http://' + prefix + i + '.example');
+for (const [label, limits, config, want] of [
+  ['pools', { pools: 1, nodesPerPool: 128, nodes: 1024, accounts: 1024, urlBytes: 4096 },
+    { plus_proxy_pools: [pool('a', ['http://a']), pool('b', ['http://b'])] }, '最多允许 1 个 Plus 代理池'],
+  ['accounts', { pools: 32, nodesPerPool: 128, nodes: 1024, accounts: 1, urlBytes: 4096 },
+    { plus_proxy_pools: [pool('a', ['http://a'])], plus_proxy_accounts: [{ account_id: 1, pool_id: 'a' }, { account_id: 2, pool_id: 'a' }] },
+    '最多允许 1 个 Plus 账号分配'],
+  ['nodes per pool', { pools: 32, nodesPerPool: 2, nodes: 1024, accounts: 1024, urlBytes: 4096 },
+    { plus_proxy_pools: [pool('a', hosts('a', 3))] }, '1–2 个代理 URL'],
+  ['total nodes', { pools: 32, nodesPerPool: 128, nodes: 3, accounts: 1024, urlBytes: 4096 },
+    { plus_proxy_pools: [pool('a', hosts('a', 2)), pool('b', hosts('b', 2))] }, '合计最多 3 个节点'],
+  ['URL bytes', { pools: 32, nodesPerPool: 128, nodes: 1024, accounts: 1024, urlBytes: 20 },
+    { plus_proxy_pools: [pool('a', ['http://long-host.example'])] }, 'URL 最多 20 字节'],
+  ['thousands', { pools: 32, nodesPerPool: 2000, nodes: 1200, accounts: 1024, urlBytes: 4096 },
+    { plus_proxy_pools: [pool('a', hosts('a', 1201))] }, '合计最多 1,200 个节点']
+]) {
+  const source = appSource.replace(declaration, 'const plusLimits = ' + JSON.stringify(limits) + ';');
+  const page = await ui(config, undefined, source);
+  await page.save();
+  assert.equal(page.payloads.length, 0, label + ' must block saving');
+  assert.ok(page.status().includes(want), label + ': ' + page.status());
+}
+`)
+}
+
+// ui/assets/app.js 中的 plusLimits 必须与后端 Plus 代理池上限一致，防止漂移。
+func TestUIPlusLimitsMatchBackend(t *testing.T) {
+	source, err := os.ReadFile("../../ui/assets/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := regexp.MustCompile(`const plusLimits = \{([^}]*)\};`).FindSubmatch(source)
+	if match == nil {
+		t.Fatal("ui/assets/app.js 未声明 plusLimits")
+	}
+	got := map[string]int{}
+	for _, entry := range strings.Split(string(match[1]), ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(entry, ":")
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		if !ok || err != nil {
+			t.Fatalf("plusLimits 条目无法解析: %q", entry)
+		}
+		got[strings.TrimSpace(key)] = n
+	}
+	want := map[string]int{
+		"pools":        maxPlusProxyPools,
+		"nodesPerPool": maxPlusProxyNodesPerPool,
+		"nodes":        maxPlusProxyNodes,
+		"accounts":     maxPlusProxyAccounts,
+		"urlBytes":     maxPlusProxyURLBytes,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("UI plusLimits = %v，后端上限为 %v", got, want)
 	}
 }
 

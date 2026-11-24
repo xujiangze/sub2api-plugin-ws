@@ -118,19 +118,26 @@ func (p *Pool) config() pluginconfig.Config {
 // 允许 WS 的账号的连接；保留的连接按新上限裁剪、按新空闲超时清理。
 // 退役的空闲连接在后台关闭，在用连接跑完当前响应、归还时关闭。
 // 不做网络 I/O，调用方可以持锁调用。
+//
+// v0.4.3：显式路由（Plus 池）连接的出口由路由自身决定，全局代理模式变化
+// 不退役它们；只有关闭 WS、固化进连接的设置变化或账号不再允许时才退役。
 func (p *Pool) Apply(cfg pluginconfig.Config) {
 	p.mu.Lock()
-	retireAll := !cfg.WebSocketEnabled || dialSettingsChanged(p.cfg, cfg)
-	retireRoutes := routeConfigIdentity(p.cfg) != routeConfigIdentity(cfg)
+	retireLegacy := !cfg.WebSocketEnabled || dialSettingsChanged(p.cfg, cfg)
+	retireRoutes := !cfg.WebSocketEnabled || routeConfigIdentity(p.cfg) != routeConfigIdentity(cfg)
 	for dial := range p.dialing {
-		if retireAll || retireRoutes || !cfg.WSAccountAllowed(dial.acct) {
+		if retireRoutes || !cfg.WSAccountAllowed(dial.acct) {
 			dial.retired = true
 		}
 	}
 	p.cfg = cfg
 	var idle []*conn
 	for c := range p.all {
-		if !retireAll && cfg.WSAccountAllowed(c.acct) && !(retireRoutes && c.stickyPartition != "") {
+		retire := retireLegacy
+		if c.stickyPartition != "" {
+			retire = retireRoutes
+		}
+		if !retire && cfg.WSAccountAllowed(c.acct) {
 			continue
 		}
 		p.removeLocked(c)
@@ -165,6 +172,22 @@ func dialSettingsChanged(old, cfg pluginconfig.Config) bool {
 // BeforeDialFunc 仅在新建 WS 连接拨号前执行，用于按实际出口改写握手头并返回
 // 要钉定在该连接上的时区。命中粘性或空闲池复用时不调用。
 type BeforeDialFunc func(ctx context.Context, header http.Header) string
+
+// DialError 是 WebSocket 握手失败。StatusCode 为上游返回的 HTTP 状态码；
+// 未收到任何 HTTP 响应（代理、网络或 TLS 失败、拨号超时）时为 0。
+type DialError struct {
+	Err        error
+	StatusCode int
+}
+
+func (e *DialError) Error() string { return e.Err.Error() }
+func (e *DialError) Unwrap() error { return e.Err }
+
+// EgressFailure 报告失败是否出在出口一侧：没有收到上游的 HTTP 响应，或代理
+// 要求认证（407）。上游拒绝握手说明出口可用。
+func (e *DialError) EgressFailure() bool {
+	return e.StatusCode == 0 || e.StatusCode == http.StatusProxyAuthRequired
+}
 
 // Acquire 租用一条上游连接（@0x100525ab0）。
 //
@@ -301,7 +324,11 @@ func (p *Pool) acquire(ctx context.Context, rawURL string, header http.Header,
 		CompressionMode: websocket.CompressionNoContextTakeover, // @0x100526188 stur #1 → DialOptions+0x38
 	})
 	if err != nil {
-		return nil, nil, err
+		dialErr := &DialError{Err: err}
+		if resp != nil {
+			dialErr.StatusCode = resp.StatusCode
+		}
+		return nil, nil, dialErr
 	}
 	wsConn.SetReadLimit(cfg.MaxWebSocketMessageBytes) // @0x10052622c 原子写 readLimit
 
@@ -462,10 +489,10 @@ func (p *Pool) release(c *conn, sticky string, broken bool) {
 	p.mu.Unlock()
 }
 
-// pruneRoutesLocked prevents session partitions from multiplying idle budgets.
-// Explicit routes share one per-account budget, with MaxCachedTransports also
-// bounding their global idle connection (and hence bucket) count. Active streams
-// and the legacy API's per-key idle semantics are deliberately untouched.
+// pruneRoutesLocked bounds the total idle connections of explicit routes by
+// MaxCachedTransports, closing the least recently idle first. Each route's own
+// bucket keeps the per-key limit of pruneKeyLocked, so sessions of one account
+// never evict each other's sticky connections. Active streams are untouched.
 func (p *Pool) pruneRoutesLocked() {
 	var idle []*conn
 	for c := range p.all {
@@ -473,15 +500,11 @@ func (p *Pool) pruneRoutesLocked() {
 			idle = append(idle, c)
 		}
 	}
+	if len(idle) <= p.cfg.MaxCachedTransports {
+		return
+	}
 	sort.Slice(idle, func(i, j int) bool { return idle[i].idleSince.After(idle[j].idleSince) })
-	perAccount := make(map[int64]int)
-	kept := 0
-	for _, c := range idle {
-		if kept < p.cfg.MaxCachedTransports && perAccount[c.acct] < p.cfg.MaxIdleWebSocketsPerAccount {
-			kept++
-			perAccount[c.acct]++
-			continue
-		}
+	for _, c := range idle[min(max(p.cfg.MaxCachedTransports, 0), len(idle)):] {
 		p.removeLocked(c)
 		go closeConn(c.ws)
 	}

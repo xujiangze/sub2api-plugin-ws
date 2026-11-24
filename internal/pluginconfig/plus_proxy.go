@@ -34,24 +34,30 @@ type PlusProxyAccount struct {
 	PoolID    string `json:"pool_id"`
 }
 
-// PlusProxyPool returns only an explicit assignment, with a copied node slice.
-// It does not determine request eligibility: callers must independently require
-// an access-token account whose plan is exactly plus. There is no default pool.
+// PlusProxyPool returns the pool for a positive account ID, with a copied node
+// slice: an explicit assignment wins, otherwise the optional default pool is
+// used. A dangling explicit assignment never falls back to the default pool. It
+// does not determine request eligibility: callers must independently require an
+// access-token account whose plan is exactly plus.
 func (c Config) PlusProxyPool(accountID int64) (PlusProxyPool, bool) {
 	if accountID <= 0 {
 		return PlusProxyPool{}, false
 	}
+	poolID := c.PlusProxyDefaultPoolID
 	for _, account := range c.PlusProxyAccounts {
-		if account.AccountID != accountID {
-			continue
+		if account.AccountID == accountID {
+			poolID = account.PoolID
+			break
 		}
-		for _, pool := range c.PlusProxyPools {
-			if pool.ID == account.PoolID {
-				pool.ProxyURLs = append([]string(nil), pool.ProxyURLs...)
-				return pool, true
-			}
+	}
+	if poolID == "" {
+		return PlusProxyPool{}, false
+	}
+	for _, pool := range c.PlusProxyPools {
+		if pool.ID == poolID {
+			pool.ProxyURLs = append([]string(nil), pool.ProxyURLs...)
+			return pool, true
 		}
-		break
 	}
 	return PlusProxyPool{}, false
 }
@@ -87,6 +93,11 @@ func (c Config) validatePlusProxy() error {
 			if _, err := canonicalPlusProxyURL(proxyURL); err != nil {
 				return fmt.Errorf("plus_proxy_pools[%d].proxy_urls[%d]: %w", i, j, err)
 			}
+		}
+	}
+	if c.PlusProxyDefaultPoolID != "" {
+		if _, exists := pools[c.PlusProxyDefaultPoolID]; !exists {
+			return errors.New("plus_proxy_default_pool_id 必须引用已存在的代理池")
 		}
 	}
 	accounts := make(map[int64]struct{}, len(c.PlusProxyAccounts))

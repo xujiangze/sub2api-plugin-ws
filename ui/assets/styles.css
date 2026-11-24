@@ -26,6 +26,9 @@ button.danger { background: #b91c1c; }
 .pool-editor textarea { font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.6; }
 .assignment-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 0 14px; }
 .remove-editor { display: block; margin-left: auto; }
+.default-pool { margin: 18px 0 6px; font-weight: 600; }
+.default-pool select { font-weight: 400; }
+.default-pool + .hint { margin-top: 6px; }
 .empty-state { margin: 8px 0 12px; padding: 12px; border: 1px dashed color-mix(in srgb, CanvasText 24%, transparent); border-radius: 6px; opacity: .75; line-height: 1.5; }
 input[aria-invalid="true"], select[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: #dc2626; outline-color: #dc2626; }
 button:disabled { cursor: not-allowed; opacity: .45; }

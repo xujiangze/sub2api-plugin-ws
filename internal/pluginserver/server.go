@@ -42,7 +42,7 @@ import (
 // 插件静态元数据（GetInfo，rodata 常量）。
 const (
 	pluginID      = "local.sub2api.openai-ws-sse-accelerator"
-	pluginVersion = "0.4.2"
+	pluginVersion = "0.4.3"
 	capability    = "openai.oauth.outbound_transport.v1"
 )
 
@@ -175,7 +175,11 @@ func (s *Server) TestConfig(ctx context.Context, req *pluginv1.TestConfigRequest
 		for _, pool := range cfg.PlusProxyPools {
 			nodes += len(pool.ProxyURLs)
 		}
-		msg += fmt.Sprintf("；Plus 代理池结构有效（%d 池 / %d 节点 / %d 账号映射，未逐节点联网探测）", len(cfg.PlusProxyPools), nodes, len(cfg.PlusProxyAccounts))
+		defaultPool := ""
+		if cfg.PlusProxyDefaultPoolID != "" {
+			defaultPool = "，默认池 " + cfg.PlusProxyDefaultPoolID
+		}
+		msg += fmt.Sprintf("；Plus 代理池结构有效（%d 池 / %d 节点 / %d 账号映射%s，未逐节点联网探测）", len(cfg.PlusProxyPools), nodes, len(cfg.PlusProxyAccounts), defaultPool)
 	}
 	return &pluginv1.TestConfigResponse{Success: true, Message: msg, LatencyMs: time.Since(start).Milliseconds()}, nil
 }
@@ -212,21 +216,52 @@ func (s *Server) Forward(stream pluginv1.TransportPlugin_ForwardServer) error {
 	if route != nil {
 		defer route.lease.Release()
 	}
+	// Plus 池节点在请求发出前失败时换节点从头重试（出口变了，时区与缓存身份
+	// 都要重算）；尝试过的节点全部失败才把错误交给宿主。
+	for attempt := 1; ; attempt++ {
+		failover := route != nil && attempt < maxPlusNodeAttempts && route.lease.CanFailover()
+		nodeErr, err := s.forwardAttempt(stream, start, body, cfg, instructionCache, route, failover)
+		if nodeErr == nil {
+			return err
+		}
+		if !route.failover() {
+			return sendForwardError(stream, "PLUGIN_UPSTREAM_TRANSPORT", publicError(nodeErr), false)
+		}
+	}
+}
+
+// forwardAttempt 执行一次 WS 优先、可回退 HTTP 的完整转发。failover 为真时，
+// Plus 池节点在请求字节发出前的失败不写错误帧，而是作为 nodeErr 返回。
+func (s *Server) forwardAttempt(
+	stream pluginv1.TransportPlugin_ForwardServer,
+	start *pluginv1.ForwardRequestStart,
+	body []byte,
+	cfg pluginconfig.Config,
+	instructionCache *codexcache.Cache,
+	route *plusRoute,
+	failover bool,
+) (nodeErr error, err error) {
 	if eligibleForWebSocket(start, body, cfg) {
 		started, wsSent, err := s.forwardWebSocket(stream, start, body, cfg, instructionCache, route)
 		switch {
 		case err == nil:
-			return nil
+			return nil, nil
 		case started:
 			// 响应已开始（Start 帧已发出），无法回退
-			return sendForwardError(stream, "PLUGIN_WS_STREAM", publicError(err), true)
+			return nil, sendForwardError(stream, "PLUGIN_WS_STREAM", publicError(err), true)
+		case failover && !wsSent && plusNodeFailed(stream.Context(), err):
+			return err, nil // 节点建连失败：换节点重试，而不是在同一节点回退 HTTP
+		case route != nil && !wsSent && plusNodeFailed(stream.Context(), err):
+			// 已无可换节点：记录节点失败；同一不可达节点上回退 HTTP 只会再等一次建连超时。
+			route.lease.RecordFailure()
+			return nil, sendForwardError(stream, "PLUGIN_UPSTREAM_TRANSPORT", publicError(err), false)
 		case cfg.HTTPFallbackBeforeFirstEvent:
-			return s.forwardHTTP(stream, start, body, cfg, wsSent, instructionCache, route) // 首事件前失败 → 透明回退 HTTP
+			return s.forwardHTTP(stream, start, body, cfg, wsSent, instructionCache, route, failover && !wsSent) // 首事件前失败 → 透明回退 HTTP
 		default:
-			return sendForwardError(stream, "PLUGIN_WS_PREFLIGHT", publicError(err), wsSent)
+			return nil, sendForwardError(stream, "PLUGIN_WS_PREFLIGHT", publicError(err), wsSent)
 		}
 	}
-	return s.forwardHTTP(stream, start, body, cfg, false, instructionCache, route)
+	return s.forwardHTTP(stream, start, body, cfg, false, instructionCache, route, failover)
 }
 
 // sendForwardError 发送错误帧并正常结束流（发送失败也返回 nil 终止）。
@@ -366,7 +401,7 @@ func (s *Server) forwardWebSocket(
 	body []byte,
 	cfg pluginconfig.Config,
 	instructionCache *codexcache.Cache,
-	routes ...*plusRoute,
+	route *plusRoute,
 ) (started bool, sent bool, err error) {
 
 	payload, prevID, err := prepareWebSocketPayload(body)
@@ -377,7 +412,7 @@ func (s *Server) forwardWebSocket(
 	if err != nil {
 		return false, false, err
 	}
-	resolvedProxy, _, err := requestProxy(cfg, start, routes)
+	resolvedProxy, _, err := requestProxy(cfg, start, route)
 	if err != nil {
 		return false, false, err
 	}
@@ -406,7 +441,7 @@ func (s *Server) forwardWebSocket(
 	ctx := stream.Context()
 	var lease *wsbridge.Lease
 	var handshake http.Header
-	if route := selectedPlusRoute(routes); route != nil {
+	if route != nil {
 		lease, handshake, err = s.wsp.AcquireRoute(ctx, wsURL, header,
 			start.GetAccountId(), start.GetAccountConcurrency(), prevID,
 			webSocketRequestScope(header, payload), beforeDial, cfg, route.route)
@@ -417,6 +452,9 @@ func (s *Server) forwardWebSocket(
 	}
 	if err != nil {
 		return false, false, err
+	}
+	if route != nil && handshake != nil {
+		route.lease.NodeReachable() // 新拨号成功：节点可达
 	}
 
 	// 任何非终态退出（含 panic 安全路径外的错误）都把连接标记为损坏。
@@ -435,7 +473,7 @@ func (s *Server) forwardWebSocket(
 		for k, v := range cfg.ExtraHeaders {
 			cacheHeader.Set(k, v)
 		}
-		rewritten, prepared := prepareCachedInstructions(instructionCache, start, body, cfg, cacheHeader, lease.ProxyIdentity(), u.Host, routeSessionKey(routes))
+		rewritten, prepared := prepareCachedInstructions(instructionCache, start, body, cfg, cacheHeader, lease.ProxyIdentity(), u.Host, routeKey(route))
 		if prepared != nil {
 			if updated, _, rewriteErr := prepareWebSocketPayload(rewritten); rewriteErr == nil {
 				payload, cachePending = updated, prepared
@@ -480,6 +518,9 @@ func (s *Server) forwardWebSocket(
 	if err != nil {
 		return false, true, err
 	}
+	if route != nil {
+		route.lease.NodeReachable() // 复用连接收到事件才说明节点仍然可达
+	}
 
 	// ---- 构造合成 SSE 响应头并发 Start 帧 ----
 	respHeader := make(http.Header)
@@ -511,7 +552,7 @@ func (s *Server) forwardWebSocket(
 		observer = codexcache.NewObserver("text/event-stream", cachePending.Model())
 	}
 	var routeObserver *codexcache.Observer
-	if selectedPlusRoute(routes) != nil && !lease.Redirected() {
+	if route != nil && !lease.Redirected() {
 		routeObserver = codexcache.NewResponseObserver("text/event-stream")
 	}
 	terminal, lastID, err := pumpWSEvents(stream, lease, cfg, doc, typ, respID, &pending, &total, observer, routeObserver)
@@ -524,7 +565,7 @@ func (s *Server) forwardWebSocket(
 		if observer != nil && err == nil {
 			instructionCache.Complete(cachePending, observer.CompletedID())
 		}
-		if route := selectedPlusRoute(routes); route != nil && routeObserver != nil && err == nil {
+		if route != nil && routeObserver != nil && err == nil {
 			route.lease.BindResponse(routeObserver.CompletedID())
 		}
 		lease.Release(strings.TrimSpace(lastID))
@@ -617,6 +658,9 @@ func terminalReusable(typ string) bool {
 //     先清理本桶空闲连接并原地重拨一次，仍未发包即失败时按 priorSent 上报
 //     RequestSent（纯 HTTP 路径为 false，允许宿主安全回退代理或切换账号）；
 //     已发包后严守 RequestSent=true，绝不重放。
+//
+// v0.4.3：failover 为真时，Plus 池节点在请求字节发出前的失败不写错误帧，而是
+// 作为 nodeErr 返回，由 Forward 换节点重试；复用空闲连接失败仍先原地重拨一次。
 func (s *Server) forwardHTTP(
 	stream pluginv1.TransportPlugin_ForwardServer,
 	start *pluginv1.ForwardRequestStart,
@@ -624,15 +668,16 @@ func (s *Server) forwardHTTP(
 	cfg pluginconfig.Config,
 	priorSent bool,
 	instructionCache *codexcache.Cache,
-	routes ...*plusRoute,
-) error {
+	route *plusRoute,
+	failover bool,
+) (nodeErr error, err error) {
 	ctx := stream.Context()
-	req, err := buildHTTPRequest(ctx, start, body, cfg, routes...)
+	req, err := buildHTTPRequest(ctx, start, body, cfg, route)
 	if err != nil {
-		return sendForwardError(stream, "PLUGIN_PROXY", publicError(err), priorSent)
+		return nil, sendForwardError(stream, "PLUGIN_PROXY", publicError(err), priorSent)
 	}
 	if cfg.RequestTimezoneMode != "off" {
-		resolvedProxy, _, _ := requestProxy(cfg, start, routes)
+		resolvedProxy, _, _ := requestProxy(cfg, start, route)
 		isJSON := start.GetHasBody() && isJSONContentType(req.Header.Get("Content-Type"))
 		hasHdr := timezone.HasTimezoneHeader(req.Header)
 		hasBody := isJSON && timezone.HasBodyTimezoneTarget(body)
@@ -646,31 +691,43 @@ func (s *Server) forwardHTTP(
 			}
 		}
 	}
-	client, release, _, proxyIdentity, err := s.acquireHTTPForRequest(start, cfg, routes)
+	client, release, _, proxyIdentity, err := s.acquireHTTPForRequest(start, cfg, route)
 	if err != nil {
-		return sendForwardError(stream, "PLUGIN_PROXY", publicError(err), priorSent)
+		return nil, sendForwardError(stream, "PLUGIN_PROXY", publicError(err), priorSent)
 	}
 	defer release()
-	rewritten, cachePending := prepareCachedInstructions(instructionCache, start, body, cfg, req.Header, proxyIdentity, req.Host, routeSessionKey(routes))
+	rewritten, cachePending := prepareCachedInstructions(instructionCache, start, body, cfg, req.Header, proxyIdentity, req.Host, routeKey(route))
 	if cachePending != nil {
 		body = rewritten
 		replaceRequestBody(req, body)
 	}
 
 	reqStart := time.Now()
-	resp, wrote, err := doHTTPAttempt(client, req)
-	if err != nil && !wrote && ctx.Err() == nil {
+	resp, wrote, reused, err := doHTTPAttempt(client, req)
+	// Plus 池只在复用的空闲连接失效时原地重拨：新建连接失败说明节点不可达，
+	// 应换节点（或在已无可换节点时直接报错），不必再等一次建连超时。
+	if err != nil && !wrote && ctx.Err() == nil && (reused || route == nil) {
 		// 发包前失败（例如复用已死连接或建连抖动）：清理该桶空闲连接并安全重试一次。
 		client.CloseIdleConnections()
 		if retryReq, rerr := cloneRequestForRetry(req); rerr == nil {
-			resp, wrote, err = doHTTPAttempt(client, retryReq)
+			resp, wrote, reused, err = doHTTPAttempt(client, retryReq)
 		}
 	}
+	// 收到响应，或在新建连接上写出请求，才说明节点可达；复用连接上的写出可能只进了缓冲。
+	if route != nil && (err == nil || wrote && !reused) {
+		route.lease.NodeReachable()
+	}
 	if err != nil {
-		return sendForwardError(stream, "PLUGIN_UPSTREAM_TRANSPORT", publicError(err), priorSent || wrote)
+		if route != nil && !wrote && ctx.Err() == nil {
+			if failover {
+				return err, nil
+			}
+			route.lease.RecordFailure()
+		}
+		return nil, sendForwardError(stream, "PLUGIN_UPSTREAM_TRANSPORT", publicError(err), priorSent || wrote)
 	}
 	if resp == nil {
-		return sendForwardError(stream, "PLUGIN_EMPTY_RESPONSE", "上游未返回响应", true)
+		return nil, sendForwardError(stream, "PLUGIN_EMPTY_RESPONSE", "上游未返回响应", true)
 	}
 	defer resp.Body.Close()
 	var observer, routeObserver *codexcache.Observer
@@ -680,13 +737,13 @@ func (s *Server) forwardHTTP(
 	if cachePending != nil && originalResponse {
 		observer = codexcache.NewObserver(resp.Header.Get("Content-Type"), cachePending.Model())
 	}
-	if selectedPlusRoute(routes) != nil && originalResponse {
+	if route != nil && originalResponse {
 		routeObserver = codexcache.NewResponseObserver(resp.Header.Get("Content-Type"))
 	}
 	if err := stream.Send(&pluginv1.ForwardResponse{
 		Frame: &pluginv1.ForwardResponse_Start{Start: responseStart(resp)},
 	}); err != nil {
-		return err
+		return nil, err
 	}
 	var total int64
 	buf := make([]byte, 32768)
@@ -703,7 +760,7 @@ func (s *Server) forwardHTTP(
 			if err := stream.Send(&pluginv1.ForwardResponse{
 				Frame: &pluginv1.ForwardResponse_BodyChunk{BodyChunk: chunk},
 			}); err != nil {
-				return err
+				return nil, err
 			}
 			total += int64(n)
 		}
@@ -711,16 +768,16 @@ func (s *Server) forwardHTTP(
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return sendForwardError(stream, "PLUGIN_RESPONSE_READ", publicError(err), true)
+			return nil, sendForwardError(stream, "PLUGIN_RESPONSE_READ", publicError(err), true)
 		}
 	}
 	if observer != nil {
 		instructionCache.Complete(cachePending, observer.CompletedID())
 	}
-	if route := selectedPlusRoute(routes); route != nil && routeObserver != nil {
+	if route != nil && routeObserver != nil {
 		route.lease.BindResponse(routeObserver.CompletedID())
 	}
-	return sendEnd(stream, total, reqStart)
+	return nil, sendEnd(stream, total, reqStart)
 }
 
 func (s *Server) resolveRequestTimezone(ctx context.Context, cfg pluginconfig.Config, proxyURL *url.URL, hasHeader, hasBody bool) string {
@@ -742,9 +799,11 @@ func isJSONContentType(ct string) bool {
 	return ct == "" || strings.HasPrefix(ct, "application/json")
 }
 
-func doHTTPAttempt(client *http.Client, req *http.Request) (*http.Response, bool, error) {
-	var wrote atomic.Bool
+// doHTTPAttempt 执行一次请求，并报告请求字节是否已写出、是否复用了空闲连接。
+func doHTTPAttempt(client *http.Client, req *http.Request) (*http.Response, bool, bool, error) {
+	var wrote, reused atomic.Bool
 	trace := &httptrace.ClientTrace{
+		GotConn:      func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
 		WroteHeaders: func() { wrote.Store(true) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			if info.Err == nil {
@@ -754,7 +813,7 @@ func doHTTPAttempt(client *http.Client, req *http.Request) (*http.Response, bool
 	}
 	traced := req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	resp, err := client.Do(traced)
-	return resp, wrote.Load(), err
+	return resp, wrote.Load(), reused.Load(), err
 }
 
 func cloneRequestForRetry(req *http.Request) (*http.Request, error) {
@@ -772,7 +831,7 @@ func cloneRequestForRetry(req *http.Request) (*http.Request, error) {
 // ---------- 辅助函数 ----------
 
 // buildHTTPRequest（@0x10052b460）：proto Start 帧 → http.Request。
-func buildHTTPRequest(ctx context.Context, start *pluginv1.ForwardRequestStart, body []byte, cfg pluginconfig.Config, routes ...*plusRoute) (*http.Request, error) {
+func buildHTTPRequest(ctx context.Context, start *pluginv1.ForwardRequestStart, body []byte, cfg pluginconfig.Config, route *plusRoute) (*http.Request, error) {
 	if start == nil || start.GetMethod() == "" || start.GetUrl() == "" {
 		return nil, errors.New("请求方法和 URL 不能为空")
 	}
@@ -809,7 +868,7 @@ func buildHTTPRequest(ctx context.Context, start *pluginv1.ForwardRequestStart, 
 	}
 	// 代理地址预校验（与原版一致：account 模式下坏账号代理在此提前报错；
 	// 实际代理生效在 transport 层）。
-	if _, _, err := requestProxy(cfg, start, routes); err != nil {
+	if _, _, err := requestProxy(cfg, start, route); err != nil {
 		return nil, err
 	}
 	return req, nil

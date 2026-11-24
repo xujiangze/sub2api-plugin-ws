@@ -13,6 +13,7 @@
   const accountsContainer = document.getElementById('plus-proxy-accounts');
   const addPoolButton = document.getElementById('plus-proxy-add-pool');
   const addAccountButton = document.getElementById('plus-proxy-add-account');
+  const defaultPoolSelect = document.getElementById('plus-proxy-default-pool');
   const plusLimits = { pools: 32, nodesPerPool: 128, nodes: 1024, accounts: 1024, urlBytes: 4096 };
   const defaultFixedTimezone = 'Asia/Singapore';
   const accountListLabels = {
@@ -23,6 +24,7 @@
   let poolRows = [];
   let accountRows = [];
   let editorSequence = 0;
+  let defaultOrphanPoolID = '';
   const numeric = ['dial_timeout_seconds','first_event_timeout_seconds','event_read_timeout_seconds','idle_websocket_timeout_seconds','max_idle_websockets_per_account','max_websocket_message_bytes'];
   if (ianaDatalist && Array.isArray(window.SUB2API_IANA_TIMEZONES)) {
     const frag = document.createDocumentFragment();
@@ -40,6 +42,7 @@
   function parseProbeURLs(text) {
     return String(text == null ? '' : text).split(/[\r\n,，]+/).map((item) => item.trim()).filter(Boolean);
   }
+  function formatCount(value) { return value.toLocaleString('en-US'); }
   function node(tag, className, text) {
     const element = document.createElement(tag);
     if (className) element.className = className;
@@ -71,30 +74,42 @@
     parent.appendChild(button);
     return button;
   }
-  function syncPoolOptionsFor(account) {
-    const selected = account.select.value;
+  function poolOptions(placeholderText, orphanPoolID) {
     const options = document.createDocumentFragment();
-    const placeholder = node('option', '', '请选择代理池（无默认分配）');
+    const placeholder = node('option', '', placeholderText);
     placeholder.value = '';
     options.appendChild(placeholder);
     for (const pool of poolRows) {
       const id = pool.id.value.trim();
       const name = pool.name.value.trim();
       const option = node('option', '', (name ? name + ' · ' : '') + (id || '未填写池 ID'));
-      // Stable editor keys keep assignments attached while a pool ID is edited.
+      // Stable editor keys keep assignments and the default pool attached
+      // while a pool ID is edited.
       option.value = pool.key;
       options.appendChild(option);
     }
-    if (account.orphanPoolID) {
-      const missing = node('option', '', '未找到代理池：' + account.orphanPoolID);
+    if (orphanPoolID) {
+      const missing = node('option', '', '未找到代理池：' + orphanPoolID);
       missing.value = 'unavailable';
       options.appendChild(missing);
     }
-    account.select.replaceChildren(options);
+    return options;
+  }
+  function syncPoolOptionsFor(account) {
+    const selected = account.select.value;
+    account.select.replaceChildren(poolOptions('请选择代理池', account.orphanPoolID));
     account.select.value = selected;
+  }
+  function syncDefaultPoolOptions() {
+    const selected = defaultPoolSelect.value;
+    defaultPoolSelect.replaceChildren(poolOptions('不使用默认池（仅按账号分配）', defaultOrphanPoolID));
+    defaultPoolSelect.value = selected;
+    // An orphaned default stays editable so it can be cleared without a pool.
+    defaultPoolSelect.disabled = poolRows.length === 0 && !defaultOrphanPoolID;
   }
   function syncPoolOptions() {
     accountRows.forEach(syncPoolOptionsFor);
+    syncDefaultPoolOptions();
   }
   function syncPlusProxyLayout() {
     poolRows.forEach((row, index) => { row.legend.textContent = '代理池 ' + (index + 1); });
@@ -132,6 +147,11 @@
       if (assigned) {
         setStatus('此代理池仍有账号分配，请先移除对应分配或改选其他池。', true);
         assigned.select.focus();
+        return;
+      }
+      if (defaultPoolSelect.value === row.key) {
+        setStatus('此代理池是默认池，请先更改默认池。', true);
+        defaultPoolSelect.focus();
         return;
       }
       poolRows = poolRows.filter((pool) => pool !== row);
@@ -174,7 +194,9 @@
     removeButton(row.element, '移除账号分配', () => {
       accountRows = accountRows.filter((account) => account !== row);
       row.element.remove();
-      setStatus('账号分配已从本页移除，保存后恢复全局代理规则。');
+      setStatus(poolRows.some((pool) => pool.key === defaultPoolSelect.value)
+        ? '账号分配已从本页移除，保存后改用默认池。'
+        : '账号分配已从本页移除，保存后恢复全局代理规则。');
       syncPlusProxyLayout();
     });
     if (!deferLayout) syncPlusProxyLayout();
@@ -187,6 +209,11 @@
     accountsContainer.replaceChildren();
     for (const pool of (data.plus_proxy_pools || [])) addPool(pool, true);
     for (const account of (data.plus_proxy_accounts || [])) addAccount(account, true);
+    const defaultPoolID = data.plus_proxy_default_pool_id ? String(data.plus_proxy_default_pool_id) : '';
+    const defaultPool = defaultPoolID && poolRows.find((pool) => pool.id.value.trim() === defaultPoolID);
+    defaultOrphanPoolID = defaultPoolID && !defaultPool ? defaultPoolID : '';
+    syncDefaultPoolOptions();
+    defaultPoolSelect.value = defaultPool ? defaultPool.key : (defaultOrphanPoolID ? 'unavailable' : '');
     syncPlusProxyLayout();
   }
   function invalidField(field, message) {
@@ -203,7 +230,7 @@
       invalidField(field, description + '：URL 仅支持 http / https / socks5 / socks5h，需包含主机，路径仅允许末尾 /，不允许查询参数或片段。');
     }
     if (new TextEncoder().encode(value).length > plusLimits.urlBytes) {
-      invalidField(field, description + '：URL 最多 4,096 字节。');
+      invalidField(field, description + '：URL 最多 ' + formatCount(plusLimits.urlBytes) + ' 字节。');
     }
     try {
       // WHATWG URL rejects scoped IPv6 hosts, but Go's proxy parser supports
@@ -220,8 +247,8 @@
     }
   }
   function readPlusProxy() {
-    if (poolRows.length > plusLimits.pools) throw new Error('最多允许 32 个 Plus 代理池。');
-    if (accountRows.length > plusLimits.accounts) throw new Error('最多允许 1,024 个 Plus 账号分配。');
+    if (poolRows.length > plusLimits.pools) throw new Error('最多允许 ' + formatCount(plusLimits.pools) + ' 个 Plus 代理池。');
+    if (accountRows.length > plusLimits.accounts) throw new Error('最多允许 ' + formatCount(plusLimits.accounts) + ' 个 Plus 账号分配。');
     const ids = new Set();
     let totalNodes = 0;
     const pools = poolRows.map((row, index) => {
@@ -236,13 +263,17 @@
       if (Array.from(name).length > 128) invalidField(row.name, description + '：名称最多 128 个字符。');
       const urls = row.urls.value.split(/[\r\n]+/).map((url) => url.trim()).filter(Boolean);
       if (urls.length === 0 || urls.length > plusLimits.nodesPerPool) {
-        invalidField(row.urls, description + '：每池需填写 1–128 个代理 URL，每行一个。');
+        invalidField(row.urls, description + '：每池需填写 1–' + formatCount(plusLimits.nodesPerPool) + ' 个代理 URL，每行一个。');
       }
       totalNodes += urls.length;
-      if (totalNodes > plusLimits.nodes) invalidField(row.urls, 'Plus 代理池合计最多 1,024 个节点。');
+      if (totalNodes > plusLimits.nodes) invalidField(row.urls, 'Plus 代理池合计最多 ' + formatCount(plusLimits.nodes) + ' 个节点。');
       urls.forEach((url, line) => validatePoolURL(url, row.urls, description + '，URL 第 ' + (line + 1) + ' 行'));
       return { id, name, proxy_urls: urls };
     });
+    const defaultPoolIndex = poolRows.findIndex((pool) => pool.key === defaultPoolSelect.value);
+    if (defaultPoolSelect.value && defaultPoolIndex < 0) {
+      invalidField(defaultPoolSelect, '默认代理池：请选择已存在的代理池，或选择“不使用默认池”。');
+    }
     const accountIDs = new Set();
     const accounts = accountRows.map((row, index) => {
       const description = '账号分配 ' + (index + 1);
@@ -257,7 +288,12 @@
       if (poolIndex < 0) invalidField(row.select, description + '：请选择已存在的代理池；如需取消分配，请移除此行。');
       return { account_id: id, pool_id: pools[poolIndex].id };
     });
-    return { plus_proxy_pools: pools, plus_proxy_accounts: accounts };
+    return {
+      plus_proxy_pools: pools,
+      plus_proxy_accounts: accounts,
+      // The select is unnamed, so FormData never serializes its editor key.
+      plus_proxy_default_pool_id: defaultPoolIndex < 0 ? '' : pools[defaultPoolIndex].id
+    };
   }
   function readForm() {
     const data = Object.assign({}, current);
@@ -314,7 +350,7 @@
   addPoolButton.addEventListener('click', () => {
     if (poolRows.length >= plusLimits.pools) return;
     const row = addPool();
-    setStatus('填写代理池后，为符合条件的账号添加分配；保存后生效。');
+    setStatus('填写代理池后，可设为默认池或为账号添加分配；保存后生效。');
     row.id.focus();
   });
   addAccountButton.addEventListener('click', () => {
@@ -322,6 +358,13 @@
     const row = addAccount();
     setStatus('填写宿主账号 ID 并选择代理池；此操作不会更改账号的订阅档位。');
     row.id.focus();
+  });
+  defaultPoolSelect.addEventListener('change', () => {
+    defaultPoolSelect.removeAttribute('aria-invalid');
+    // Keep the orphan option while it is still selected; never clear it silently.
+    if (defaultPoolSelect.value === 'unavailable') return;
+    defaultOrphanPoolID = '';
+    syncDefaultPoolOptions();
   });
   form.proxy_mode.addEventListener('change', syncLayout);
   form.websocket_scope.addEventListener('change', syncLayout);

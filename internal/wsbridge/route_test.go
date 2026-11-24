@@ -2,8 +2,10 @@ package wsbridge_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -310,7 +312,13 @@ func TestAcquireRouteBoundsIdleAcrossSessionPartitions(t *testing.T) {
 				t.Fatal("idle limit evicted the most recently released connection")
 			}
 			oldest, handshake := acquireRoute(t, pool, rawURL, cfg, newRoute(t, "", "session-0"), "shared-response", nil)
-			if handshake == nil || connectionID(t, oldest) == firstID {
+			if limit == "account" {
+				// Each session has its own bucket: the per-key limit never lets
+				// sessions of one account evict each other's sticky connections.
+				if handshake != nil || connectionID(t, oldest) != firstID {
+					t.Fatal("another session of the same account evicted a sticky connection")
+				}
+			} else if handshake == nil || connectionID(t, oldest) == firstID {
 				t.Fatal("session partitions multiplied the configured idle connection limit")
 			}
 			if connectionID(t, active) != activeID {
@@ -469,6 +477,108 @@ func TestAcquireRouteHTTPFallbackKeepsEgressAndTuningAcrossApply(t *testing.T) {
 	}
 	if string(body) != "Basic YWxpY2U6b25l" || wrongEgress.Load() != 0 {
 		t.Fatal("WS-to-HTTP fallback drifted to the newly applied proxy")
+	}
+}
+
+// The local server doubles as an HTTP proxy endpoint and WebSocket upstream.
+// Connection IDs travel over real frames so tests never inspect pool internals.
+func TestApplyRetiresExplicitRoutesOnlyForTheirOwnSettings(t *testing.T) {
+	server, _ := newRouteEchoServer(t)
+	cfg := pluginconfig.Default()
+	pool := wsbridge.New(cfg, transport.New(cfg))
+	rawURL := "ws" + server.URL[4:]
+	route := newRoute(t, "", "session")
+	explicit, _ := acquireRoute(t, pool, rawURL, cfg, route, "", nil)
+	explicitID := connectionID(t, explicit)
+	explicit.Release("explicit-response")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	legacy, _, err := pool.Acquire(ctx, rawURL, http.Header{}, 8, 3, "", "", wsbridge.RequestScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID := connectionID(t, legacy)
+	legacy.Release("legacy-response")
+
+	next := cfg
+	next.ProxyMode = "disabled" // Global egress only; explicit routes carry their own.
+	pool.Apply(next)
+	kept, handshake := acquireRoute(t, pool, rawURL, next, route, "explicit-response", nil)
+	if handshake != nil || connectionID(t, kept) != explicitID {
+		t.Fatal("a global proxy mode change retired an explicit-route connection")
+	}
+	kept.Release("explicit-response")
+	redialed, handshake, err := pool.Acquire(ctx, rawURL, http.Header{}, 8, 3, "", "legacy-response", wsbridge.RequestScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(redialed.MarkBroken)
+	if handshake == nil || connectionID(t, redialed) == legacyID {
+		t.Fatal("a global proxy mode change kept a legacy connection")
+	}
+
+	for _, change := range []func(*pluginconfig.Config){
+		func(c *pluginconfig.Config) { c.WebSocketEnabled = false },
+		func(c *pluginconfig.Config) { c.MaxWebSocketMessageBytes *= 2 },
+	} {
+		current, _ := acquireRoute(t, pool, rawURL, next, route, "explicit-response", nil)
+		currentID := connectionID(t, current)
+		current.Release("explicit-response")
+		retired := next
+		change(&retired)
+		pool.Apply(retired)
+		pool.Apply(next)
+		fresh, handshake := acquireRoute(t, pool, rawURL, next, route, "explicit-response", nil)
+		if handshake == nil || connectionID(t, fresh) == currentID {
+			t.Fatal("disabling WebSocket or changing route settings kept an explicit-route connection")
+		}
+		fresh.Release("explicit-response")
+	}
+}
+
+func TestDialErrorClassifiesEgressFailures(t *testing.T) {
+	cfg := pluginconfig.Default()
+	cfg.DialTimeoutSeconds = 2
+	pool := wsbridge.New(cfg, transport.New(cfg))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadProxy := "http://" + ln.Addr().String()
+	_ = ln.Close()
+	rejecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream rejected the upgrade", http.StatusForbidden)
+	}))
+	t.Cleanup(rejecting.Close)
+	for _, tc := range []struct {
+		name   string
+		proxy  string
+		status int
+		egress bool
+	}{
+		{"closed proxy port", deadProxy, 0, true},
+		{"upstream rejection", rejecting.URL, http.StatusForbidden, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			lease, _, err := pool.AcquireRoute(ctx, "ws://upstream.invalid/responses", http.Header{}, 8, 3, "",
+				wsbridge.RequestScope{}, nil, cfg, newRoute(t, tc.proxy, tc.name))
+			if lease != nil {
+				lease.MarkBroken()
+			}
+			var dialErr *wsbridge.DialError
+			if !errors.As(err, &dialErr) {
+				t.Fatalf("dial failure is not a DialError: %v", err)
+			}
+			if dialErr.StatusCode != tc.status || dialErr.EgressFailure() != tc.egress || dialErr.Error() != dialErr.Unwrap().Error() {
+				t.Fatalf("misclassified dial failure: status=%d egress=%t", dialErr.StatusCode, dialErr.EgressFailure())
+			}
+		})
+	}
+	proxyAuth := &wsbridge.DialError{Err: errors.New("proxy auth"), StatusCode: http.StatusProxyAuthRequired}
+	if !proxyAuth.EgressFailure() {
+		t.Fatal("a proxy authentication failure must count as an egress failure")
 	}
 }
 

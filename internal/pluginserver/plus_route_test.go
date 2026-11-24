@@ -35,6 +35,27 @@ func TestPlusSessionIdentitySeparatesThreadsAndIgnoresTurnIDs(t *testing.T) {
 	}
 }
 
+func TestPlusSessionIdentityUsesTheFirstStableSelector(t *testing.T) {
+	base, _ := plusSessionIdentity(http.Header{"Session_id": {"account-wide"}}, []byte(`{"client_metadata":{"thread_id":"thread-1"}}`))
+	for name, header := range map[string]http.Header{
+		"extra thread header":  {"Session_id": {"account-wide"}, "Thread-Id": {"thread-1"}},
+		"no session header":    {},
+		"other session header": {"Session_id": {"another-session"}, "X-Session-Id": {"x"}},
+	} {
+		if key, _ := plusSessionIdentity(header, []byte(`{"client_metadata":{"thread_id":"thread-1"},"prompt_cache_key":"cache"}`)); key != base {
+			t.Fatalf("%s: extra or missing lower-priority fields changed the session key", name)
+		}
+	}
+	// The same thread carried only by the header thread keeps the same key.
+	if key, _ := plusSessionIdentity(http.Header{"Thread-Id": {"thread-1"}}, nil); key != base {
+		t.Fatal("the same thread ID from another field produced a different key")
+	}
+	session, _ := plusSessionIdentity(http.Header{"Session_id": {"account-wide"}}, nil)
+	if session == base {
+		t.Fatal("a thread selector must take precedence over the session ID")
+	}
+}
+
 func TestPlusEligibilityUsesEffectiveOAuthIdentity(t *testing.T) {
 	for _, plan := range []string{"plus", "pro", "team", "business", "enterprise", "free", "", "plus_pro", "PLUS"} {
 		t.Run(plan, func(t *testing.T) {
